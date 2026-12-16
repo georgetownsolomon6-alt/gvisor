@@ -411,6 +411,9 @@ type Cgroup interface {
 	CPUUsage() (uint64, error)
 	NumCPU() (int, error)
 	MemoryLimit() (uint64, error)
+	// SetMemorySwapMax sets memory.swap.max in bytes; -1 means unlimited.
+	// cgroup v1 does not have a separate memory.swap.max control.
+	SetMemorySwapMax(swap int64) error
 	MakePath(controllerName string) string
 }
 
@@ -428,6 +431,12 @@ type cgroupV1 struct {
 	Name    string            `json:"name"`
 	Parents map[string]string `json:"parents"`
 	Own     map[string]bool   `json:"own"`
+}
+
+// SetMemorySwapMax implements Cgroup.SetMemorySwapMax. cgroup v1 has no
+// separate memory.swap.max control.
+func (*cgroupV1) SetMemorySwapMax(int64) error {
+	return errors.New("cgroup v1 has no memory.swap.max")
 }
 
 // NewFromPath creates a new Cgroup instance from the specified relative path.

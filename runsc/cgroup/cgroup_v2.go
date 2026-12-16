@@ -42,7 +42,8 @@ const (
 	subtreeControl    = "cgroup.subtree_control"
 	controllersFile   = "cgroup.controllers"
 	cgroup2Key        = "cgroup2"
-	memoryLimitCgroup = "memory.max"
+	memoryLimitCgroup   = "memory.max"
+	memorySwapMaxCgroup = "memory.swap.max"
 	cpuLimitCgroup    = "cpu.max"
 	maxLimitStr       = "max"
 )
@@ -666,6 +667,52 @@ func setMemorySwap(spec *specs.LinuxResources, path string) error {
 		}
 	}
 	return nil
+}
+
+
+// MemorySwapMax returns the memory.swap.max requested by res and whether
+// the spec explicitly sets a swap limit. Unified takes precedence because
+// cgroupV2.Update applies unified resources after structured fields.
+func MemorySwapMax(res *specs.LinuxResources) (int64, bool, error) {
+	if res == nil {
+		return 0, false, nil
+	}
+	if v, ok := res.Unified[memorySwapMaxCgroup]; ok {
+		v = strings.TrimSpace(v)
+		if v == maxLimitStr {
+			return -1, true, nil
+		}
+		swap, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || swap < 0 {
+			return 0, false, fmt.Errorf("invalid unified resource %s=%q", memorySwapMaxCgroup, v)
+		}
+		return swap, true, nil
+	}
+	// setMemorySwap leaves memory.swap.max unchanged when Swap is zero.
+	if res.Memory == nil || res.Memory.Swap == nil || *res.Memory.Swap == 0 {
+		return 0, false, nil
+	}
+	limit := int64(-1)
+	if res.Memory.Limit != nil {
+		limit = *res.Memory.Limit
+	}
+	swap, err := convertMemorySwapToCgroupV2Value(*res.Memory.Swap, limit)
+	if err != nil {
+		return 0, false, err
+	}
+	return swap, true, nil
+}
+
+// SetMemorySwapMax implements Cgroup.SetMemorySwapMax.
+func (c *cgroupV2) SetMemorySwapMax(swap int64) error {
+	if swap < -1 {
+		return fmt.Errorf("invalid memory.swap.max value %d", swap)
+	}
+	value := maxLimitStr
+	if swap >= 0 {
+		value = strconv.FormatInt(swap, 10)
+	}
+	return setValue(c.MakePath(""), memorySwapMaxCgroup, value)
 }
 
 type pid2 struct {

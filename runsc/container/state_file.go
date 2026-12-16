@@ -16,6 +16,7 @@ package container
 
 import (
 	"encoding/json"
+	"hash/fnv"
 	"fmt"
 	"io"
 	"os"
@@ -473,6 +474,32 @@ func (s *StateFile) tmpStatePath() string {
 // lockPath is the full path to the lock file.
 func (s *StateFile) lockPath() string {
 	return buildPath(s.RootDir, s.ID, "lock")
+}
+
+
+// sandboxCgroupLockStripes bounds persistent lock files independently of
+// the number of sandboxes created over the lifetime of the runtime root.
+const sandboxCgroupLockStripes = 64
+
+// lockSandboxCgroupResources serializes sandbox-wide resource aggregation
+// across runsc processes. Lock files are intentionally never removed: unlinking
+// a flock file while a process holds it or waits on it can split waiters across
+// different inodes and defeat mutual exclusion. Hash collisions only introduce
+// contention between otherwise unrelated sandboxes.
+func lockSandboxCgroupResources(rootDir, sandboxID string) (func() error, error) {
+	lockDir := filepath.Join(rootDir, ".sandbox-cgroup-locks")
+	if err := os.MkdirAll(lockDir, 0700); err != nil {
+		return nil, fmt.Errorf("creating sandbox cgroup lock directory: %w", err)
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(sandboxID))
+	stripe := h.Sum32() % sandboxCgroupLockStripes
+	lockPath := filepath.Join(lockDir, fmt.Sprintf("%02x.lock", stripe))
+	lock := flock.New(lockPath)
+	if err := lock.Lock(); err != nil {
+		return nil, fmt.Errorf("acquiring sandbox cgroup resource lock %q: %w", lockPath, err)
+	}
+	return lock.Unlock, nil
 }
 
 // Destroy deletes all state created by the stateFile. It may be called with the

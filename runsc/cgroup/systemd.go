@@ -212,6 +212,33 @@ func (c *cgroupSystemd) Update(res *specs.LinuxResources) error {
 	return (&io2{}).set(res, c.MakePath(""))
 }
 
+
+// SetMemorySwapMax implements Cgroup.SetMemorySwapMax. Setting the unit
+// property keeps the value in force if systemd reapplies unit properties.
+func (c *cgroupSystemd) SetMemorySwapMax(swap int64) error {
+	if swap < -1 {
+		return fmt.Errorf("invalid memory.swap.max value %d", swap)
+	}
+	prop := ^uint64(0) // systemd represents infinity as UINT64_MAX.
+	if swap >= 0 {
+		prop = uint64(swap)
+	}
+	ctx := context.Background()
+	conn, err := systemdDbus.NewWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetUnitPropertiesContext(ctx, c.unitName(), true /* runtime */, newProp("MemorySwapMax", prop)); err != nil {
+		var derr dbus.Error
+		if errors.As(err, &derr) && derr.Name == "org.freedesktop.systemd1.NoSuchUnit" {
+			return fmt.Errorf("setting MemorySwapMax of systemd unit %q: %w: %w", c.unitName(), os.ErrNotExist, err)
+		}
+		return fmt.Errorf("setting MemorySwapMax of systemd unit %q: %w", c.unitName(), err)
+	}
+	return nil
+}
+
 func (c *cgroupSystemd) unitName() string {
 	return fmt.Sprintf("%s-%s.scope", c.ScopePrefix, c.Name)
 }
