@@ -27,54 +27,92 @@ import (
 func TestSandboxCgroupResourceLockSerializesProcesses(t *testing.T) {
 	const (
 		helperEnv = "GVISOR_SANDBOX_CGROUP_LOCK_HELPER"
-		rootEnv = "GVISOR_SANDBOX_CGROUP_LOCK_ROOT"
+		rootEnv   = "GVISOR_SANDBOX_CGROUP_LOCK_ROOT"
 	)
 	if os.Getenv(helperEnv) == "1" {
 		fmt.Fprintln(os.Stdout, "attempting")
 		unlock, err := lockSandboxCgroupResources(os.Getenv(rootEnv), "shared-sandbox")
-		if err != nil { t.Fatalf("lockSandboxCgroupResources(): %v", err) }
+		if err != nil {
+			t.Fatalf("lockSandboxCgroupResources(): %v", err)
+		}
 		fmt.Fprintln(os.Stdout, "locked")
 		scanner := bufio.NewScanner(os.Stdin)
 		if !scanner.Scan() {
-			if err := scanner.Err(); err != nil { t.Fatalf("reading release signal: %v", err) }
+			if err := scanner.Err(); err != nil {
+				t.Fatalf("reading release signal: %v", err)
+			}
 			t.Fatal("stdin closed before release signal")
 		}
-		if scanner.Text() != "release" { t.Fatalf("unexpected release signal %q", scanner.Text()) }
-		if err := unlock(); err != nil { t.Fatalf("unlock(): %v", err) }
+		if scanner.Text() != "release" {
+			t.Fatalf("unexpected release signal %q", scanner.Text())
+		}
+		if err := unlock(); err != nil {
+			t.Fatalf("unlock(): %v", err)
+		}
 		return
 	}
 
 	rootDir := t.TempDir()
 	parentUnlock, err := lockSandboxCgroupResources(rootDir, "shared-sandbox")
-	if err != nil { t.Fatalf("parent lock: %v", err) }
+	if err != nil {
+		t.Fatalf("parent lock: %v", err)
+	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSandboxCgroupResourceLockSerializesProcesses$")
 	cmd.Env = append(os.Environ(), helperEnv+"=1", rootEnv+"="+rootDir)
 	stdin, err := cmd.StdinPipe()
-	if err != nil { parentUnlock(); t.Fatal(err) }
+	if err != nil {
+		parentUnlock()
+		t.Fatal(err)
+	}
 	stdout, err := cmd.StdoutPipe()
-	if err != nil { parentUnlock(); t.Fatal(err) }
+	if err != nil {
+		parentUnlock()
+		t.Fatal(err)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil { parentUnlock(); t.Fatalf("start helper: %v", err) }
+	if err := cmd.Start(); err != nil {
+		parentUnlock()
+		t.Fatalf("start helper: %v", err)
+	}
 
 	reader := bufio.NewReader(stdout)
-	first, err := reader.ReadString('\n')
-	if err != nil || first != "attempting\n" {
+	type readResult struct {
+		line string
+		err  error
+	}
+	firstLine := make(chan readResult, 1)
+	go func() {
+		line, err := reader.ReadString('\n')
+		firstLine <- readResult{line: line, err: err}
+	}()
+	select {
+	case got := <-firstLine:
+		if got.err != nil || got.line != "attempting\n" {
+			parentUnlock()
+			cmd.Process.Kill()
+			cmd.Wait()
+			t.Fatalf("helper first output=%q err=%v stderr=%s", got.line, got.err, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
 		parentUnlock()
 		cmd.Process.Kill()
 		cmd.Wait()
-		t.Fatalf("helper output=%q err=%v stderr=%s", first, err, stderr.String())
+		t.Fatal("helper did not start")
 	}
-	type readResult struct { line string; err error }
+
 	lockedLine := make(chan readResult, 1)
-	go func() { line, err := reader.ReadString('\n'); lockedLine <- readResult{line,err} }()
+	go func() {
+		line, err := reader.ReadString('\n')
+		lockedLine <- readResult{line: line, err: err}
+	}()
 	select {
 	case got := <-lockedLine:
 		parentUnlock()
 		cmd.Process.Kill()
 		cmd.Wait()
 		t.Fatalf("child crossed lock before release: line=%q err=%v", got.line, got.err)
-	case <-time.After(150*time.Millisecond):
+	case <-time.After(150 * time.Millisecond):
 	}
 	if err := parentUnlock(); err != nil {
 		cmd.Process.Kill()
@@ -86,14 +124,19 @@ func TestSandboxCgroupResourceLockSerializesProcesses(t *testing.T) {
 		if got.err != nil || got.line != "locked\n" {
 			cmd.Process.Kill()
 			cmd.Wait()
-			t.Fatalf("child lock output=%q err=%v stderr=%s",got.line,got.err,stderr.String())
+			t.Fatalf("child lock output=%q err=%v stderr=%s", got.line, got.err, stderr.String())
 		}
-	case <-time.After(5*time.Second):
+	case <-time.After(5 * time.Second):
 		cmd.Process.Kill()
 		cmd.Wait()
 		t.Fatal("child did not acquire lock after parent release")
 	}
-	if _,err:=fmt.Fprintln(stdin,"release");err!=nil {cmd.Process.Kill();t.Fatalf("send release: %v",err)}
+	if _, err := fmt.Fprintln(stdin, "release"); err != nil {
+		cmd.Process.Kill()
+		t.Fatalf("send release: %v", err)
+	}
 	stdin.Close()
-	if err:=cmd.Wait();err!=nil {t.Fatalf("helper process: %v stderr=%s",err,stderr.String())}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper process: %v stderr=%s", err, stderr.String())
+	}
 }
