@@ -231,7 +231,7 @@ func (c *cgroupSystemd) SetMemorySwapMax(swap int64) error {
 	if err := conn.SetUnitPropertiesContext(
 		ctx,
 		c.unitName(),
-		true, /* runtime */,
+		true, /* runtime */
 		newProp("MemorySwapMax", prop),
 	); err != nil {
 		var derr dbus.Error
