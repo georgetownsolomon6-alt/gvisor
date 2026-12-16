@@ -1152,3 +1152,34 @@ func TestNoRootPodMemorySwap(t *testing.T) {
 	p.update(0, swapRes(fmt.Sprint(8*mib)))
 	p.checkSwap("after raising sandbox ceiling", fmt.Sprint(1*mib))
 }
+
+
+func TestPodMemorySwapConcurrentUpdates(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes("0")}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	for round := int64(1); round <= 10; round++ {
+		limits := []int64{round * mib, (round + 1) * mib}
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		for i := range 2 {
+			go func(i int) {
+				<-start
+				errs <- p.containers[i+1].Update(p.conf, swapRes(fmt.Sprint(limits[i])))
+			}(i)
+		}
+		close(start)
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: concurrent Update failed: %v", round, err)
+			}
+		}
+		p.checkSwap(
+			fmt.Sprintf("after concurrent update round %d", round),
+			fmt.Sprint((limits[0]+limits[1])),
+		)
+	}
+}
+
