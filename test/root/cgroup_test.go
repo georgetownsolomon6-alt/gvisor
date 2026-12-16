@@ -39,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	runsccontainer "gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/sandbox"
 )
 
@@ -976,4 +977,177 @@ func checkGoferMaxProcsEnv(t *testing.T, pid int, wantProcs string) {
 	if len(godebugVals) != 1 || !strings.HasSuffix(godebugVals[0], "containermaxprocs=0,updatemaxprocs=0") {
 		t.Errorf("gofer %d GODEBUG = %v, want single entry ending with containermaxprocs=0,updatemaxprocs=0", pid, godebugVals)
 	}
+}
+
+
+const mib = 1 << 20
+
+func swapRes(v string) *specs.LinuxResources {
+	return &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": v}}
+}
+
+// swapPod represents a CRI pod whose application containers all run in the
+// sandbox cgroup.
+type swapPod struct {
+	t          *testing.T
+	conf       *config.Config
+	containers []*runsccontainer.Container
+	swapFile   string
+}
+
+// startSwapPod creates the pod cgroup as kubelet does, then starts the
+// sandbox and application containers against it. The pod uses a cgroup v2
+// parent so that memory.swap.max can be read from the shared sandbox cgroup.
+func startSwapPod(t *testing.T, podSpecs []*specs.Spec, ids []string, noRootContainer bool) *swapPod {
+	t.Helper()
+	if !cgroup.IsOnlyV2() {
+		t.Skip("pod swap limits are only applied on cgroup v2")
+	}
+
+	podCgroup := "/" + testutil.RandomID("runsc-pod")
+	podCgroupPath := cgroupPath(podCgroup)
+	if err := os.Mkdir(podCgroupPath, 0o755); err != nil {
+		t.Fatalf("creating pod cgroup: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(podCgroupPath); err != nil {
+			t.Errorf("removing pod cgroup: %v", err)
+		}
+	})
+
+	if !noRootContainer {
+		podSpecs[0].Annotations["dev.gvisor.spec.cgroup-parent"] = podCgroup
+	}
+	for i, spec := range podSpecs {
+		if spec.Linux == nil {
+			spec.Linux = &specs.Linux{}
+		}
+		spec.Linux.CgroupsPath = filepath.Join(podCgroup, ids[i])
+	}
+
+	rootDir, clean, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("creating runtime root: %v", err)
+	}
+	t.Cleanup(clean)
+	p := &swapPod{t: t, conf: testutil.TestConfig(t)}
+	p.conf.RootDir = rootDir
+
+	for i, spec := range podSpecs {
+		bundleDir, clean, err := testutil.SetupBundleDir(spec)
+		if err != nil {
+			t.Fatalf("setting up bundle %d: %v", i, err)
+		}
+		t.Cleanup(clean)
+
+		c, err := runsccontainer.New(p.conf, runsccontainer.Args{
+			ID:              ids[i],
+			Spec:            spec,
+			BundleDir:       bundleDir,
+			NoRootContainer: i == 0 && noRootContainer,
+		})
+		if err != nil {
+			t.Fatalf("creating container %d: %v", i, err)
+		}
+		p.containers = append(p.containers, c)
+		t.Cleanup(func() {
+			if err := c.Destroy(); err != nil {
+				t.Errorf("destroying container %q: %v", c.ID, err)
+			}
+		})
+		if err := c.Start(p.conf); err != nil {
+			t.Fatalf("starting container %q: %v", c.ID, err)
+		}
+
+		if i == 0 {
+			sandboxCgroup := c.Sandbox.CgroupJSON.Cgroup.MakePath("")
+			wantSuffix := filepath.Join(podCgroup, ids[0])
+			if !strings.HasSuffix(sandboxCgroup, wantSuffix) {
+				t.Fatalf("sandbox cgroup = %q, want suffix %q", sandboxCgroup, wantSuffix)
+			}
+			p.swapFile = filepath.Join(sandboxCgroup, "memory.swap.max")
+			if _, err := os.Stat(p.swapFile); errors.Is(err, os.ErrNotExist) {
+				t.Skipf("%q does not exist: host has no swap accounting", p.swapFile)
+			}
+		}
+	}
+	return p
+}
+
+func (p *swapPod) checkSwap(when, want string) {
+	p.t.Helper()
+	data, err := os.ReadFile(p.swapFile)
+	if err != nil {
+		p.t.Fatalf("reading %q: %v", p.swapFile, err)
+	}
+	if got := strings.TrimSpace(string(data)); got != want {
+		p.t.Errorf("memory.swap.max %s = %q, want %q", when, got, want)
+	}
+}
+
+func (p *swapPod) update(i int, res *specs.LinuxResources) {
+	p.t.Helper()
+	if err := p.containers[i].Update(p.conf, res); err != nil {
+		p.t.Fatalf("updating container %d: %v", i, err)
+	}
+}
+
+func (p *swapPod) destroy(i int) {
+	p.t.Helper()
+	if err := p.containers[i].Destroy(); err != nil {
+		p.t.Fatalf("destroying container %d: %v", i, err)
+	}
+}
+
+// TestPodMemorySwap verifies NoSwap and LimitedSwap aggregation, resource
+// updates, invalid updates, deletion, and the sandbox-spec upper bound.
+func TestPodMemorySwap(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	p.checkSwap("after all containers start", fmt.Sprint(2*mib))
+	p.update(1, swapRes(fmt.Sprint(1*mib)))
+	p.checkSwap("after updating the NoSwap container", fmt.Sprint(3*mib))
+
+	limit, swap := int64(256*mib), int64(128*mib)
+	bad := &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: &limit, Swap: &swap}}
+	if err := p.containers[1].Update(p.conf, bad); err == nil {
+		t.Error("Update() with memory+swap below memory succeeded, want error")
+	}
+	p.checkSwap("after a failed update", fmt.Sprint(3*mib))
+
+	p.update(2, swapRes(fmt.Sprint(2*mib)))
+	p.checkSwap("after updating the other container", fmt.Sprint(3*mib))
+	p.destroy(2)
+	p.checkSwap("after destroying a container", fmt.Sprint(1*mib))
+
+	p.update(0, swapRes(fmt.Sprint(10*mib)))
+	p.checkSwap("after raising sandbox ceiling above the sum", fmt.Sprint(1*mib))
+	p.update(1, &specs.LinuxResources{})
+	p.checkSwap("after removing an application swap limit", fmt.Sprint(10*mib))
+}
+
+// TestNoRootPodMemorySwap verifies that a sandbox without a CRI root container
+// still clamps the aggregate application swap budget to the sandbox spec.
+func TestNoRootPodMemorySwap(t *testing.T) {
+	podSpecs, ids := createSpecs(nil, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[0] = &specs.Spec{
+		Version: specs.Version,
+		Linux:   &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))},
+	}
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(1 * mib))}
+	p := startSwapPod(t, podSpecs, ids, true /* noRootContainer */)
+
+	p.checkSwap("after all containers start", fmt.Sprint(1*mib))
+	p.update(1, swapRes(fmt.Sprint(4*mib)))
+	p.checkSwap("after aggregate exceeds sandbox ceiling", fmt.Sprint(2*mib))
+	p.update(1, &specs.LinuxResources{})
+	p.checkSwap("after removing one application swap limit", fmt.Sprint(2*mib))
+	p.destroy(1)
+	p.checkSwap("after destroying a container", fmt.Sprint(1*mib))
+	p.update(0, swapRes(fmt.Sprint(8*mib)))
+	p.checkSwap("after raising sandbox ceiling", fmt.Sprint(1*mib))
 }
