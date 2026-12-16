@@ -245,7 +245,6 @@ func blockUntilWaitable(pid int) error {
 	return err
 }
 
-
 func TestPodMemorySwapMax(t *testing.T) {
 	const sandboxID = "pause"
 	newContainer := func(id, containerType string, res *specs.LinuxResources) *Container {
@@ -282,46 +281,46 @@ func TestPodMemorySwapMax(t *testing.T) {
 		{name: "only-pause", containers: []*Container{pause}, want: -1},
 		{name: "only-pause-with-limit", containers: []*Container{sandboxWithSwap("2048")}, want: 2048},
 		{
-			name: "not-a-pod",
+			name:       "not-a-pod",
 			containers: []*Container{newContainer(sandboxID, specutils.ContainerdContainerTypeContainer, nil), app("a", noSwap)},
-			want: -1,
+			want:       -1,
 		},
 		{name: "no-swap", containers: []*Container{pause, app("a", noSwap), app("b", swap("0"))}, want: 0},
 		{
-			name: "sum",
+			name:       "sum",
 			containers: []*Container{pause, app("a", swap("1024")), app("b", swap("4096")), app("c", noSwap)},
-			want: 5120,
+			want:       5120,
 		},
 		{name: "one-unlimited", containers: []*Container{pause, app("a", noSwap), app("b", swap("max"))}, want: -1},
 		{name: "one-unset", containers: []*Container{pause, app("a", noSwap), app("b", nil)}, want: -1},
 		{
-			name: "overflow",
+			name:       "overflow",
 			containers: []*Container{pause, app("a", swap(strconv.FormatInt(math.MaxInt64, 10))), app("b", swap("1"))},
-			want: -1,
+			want:       -1,
 		},
 		{name: "invalid", containers: []*Container{pause, app("a", swap("invalid"))}, wantErr: true},
 		{name: "no-root-only-sandbox", noRootContainer: true, containers: []*Container{noRootSandbox}, want: -1},
 		{
-			name: "no-root-sum",
+			name:            "no-root-sum",
 			noRootContainer: true,
-			containers: []*Container{noRootSandbox, app("a", swap("1024")), app("b", noSwap)},
-			want: 1024,
+			containers:      []*Container{noRootSandbox, app("a", swap("1024")), app("b", noSwap)},
+			want:            1024,
 		},
 		{name: "no-root-unlimited", noRootContainer: true, containers: []*Container{noRootSandbox, app("a", nil)}, want: -1},
 		{
-			name: "sandbox-ceiling-zero",
+			name:       "sandbox-ceiling-zero",
 			containers: []*Container{sandboxWithSwap("0"), app("a", noSwap), app("b", nil)},
-			want: 0,
+			want:       0,
 		},
 		{
-			name: "sandbox-limit-below-sum",
+			name:       "sandbox-limit-below-sum",
 			containers: []*Container{sandboxWithSwap("2048"), app("a", swap("1024")), app("b", swap("4096"))},
-			want: 2048,
+			want:       2048,
 		},
 		{
-			name: "sandbox-limit-above-sum",
+			name:       "sandbox-limit-above-sum",
 			containers: []*Container{sandboxWithSwap("8192"), app("a", swap("1024")), app("b", swap("4096"))},
-			want: 5120,
+			want:       5120,
 		},
 		{name: "sandbox-unlimited", containers: []*Container{sandboxWithSwap("max"), app("a", swap("1024"))}, want: 1024},
 		{name: "sandbox-invalid", containers: []*Container{sandboxWithSwap("lots"), app("a", swap("1024"))}, wantErr: true},
