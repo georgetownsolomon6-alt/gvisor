@@ -688,14 +688,19 @@ func MemorySwapMax(res *specs.LinuxResources) (int64, bool, error) {
 		}
 		return swap, true, nil
 	}
-	// setMemorySwap leaves memory.swap.max unchanged when Swap is zero.
-	if res.Memory == nil || res.Memory.Swap == nil || *res.Memory.Swap == 0 {
+	if res.Memory == nil || res.Memory.Swap == nil {
 		return 0, false, nil
 	}
-	limit := int64(-1)
-	if res.Memory.Limit != nil {
-		limit = *res.Memory.Limit
+	// Keep this validation consistent with setMemorySwap: OCI Memory.Swap
+	// cannot be applied without an explicit Memory.Limit.
+	if res.Memory.Limit == nil {
+		return 0, false, errors.New("cgroup: Memory.Swap is set without Memory.Limit")
 	}
+	// setMemorySwap leaves memory.swap.max unchanged when Swap is zero.
+	if *res.Memory.Swap == 0 {
+		return 0, false, nil
+	}
+	limit := *res.Memory.Limit
 	swap, err := convertMemorySwapToCgroupV2Value(*res.Memory.Swap, limit)
 	if err != nil {
 		return 0, false, err
