@@ -476,7 +476,6 @@ func (s *StateFile) lockPath() string {
 	return buildPath(s.RootDir, s.ID, "lock")
 }
 
-
 // sandboxCgroupLockStripes bounds persistent lock files independently of
 // the number of sandboxes created over the lifetime of the runtime root.
 const sandboxCgroupLockStripes = 64
