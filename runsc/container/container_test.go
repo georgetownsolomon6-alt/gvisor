@@ -254,7 +254,7 @@ func TestPodMemorySwapMax(t *testing.T) {
 			Linux: &specs.Linux{Resources: res},
 		}}
 	}
-	pause := newContainer(sandboxID, specutils.ContainerTypeSandbox, nil)
+	pause := newContainer(sandboxID, specutils.ContainerdContainerTypeSandbox, nil)
 	noSwap := &specs.LinuxResources{
 		Memory: &specs.LinuxMemory{Limit: int64Ptr(128 << 20), Swap: int64Ptr(128 << 20)},
 		Unified: map[string]string{"memory.swap.max": "0"},
@@ -263,11 +263,11 @@ func TestPodMemorySwapMax(t *testing.T) {
 		return &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": v}}
 	}
 	app := func(id string, res *specs.LinuxResources) *Container {
-		return newContainer(id, specutils.ContainerTypeContainer, res)
+		return newContainer(id, specutils.ContainerdContainerTypeContainer, res)
 	}
 	noRootSandbox := &Container{ID: sandboxID, Spec: &specs.Spec{}}
 	sandboxWithSwap := func(v string) *Container {
-		return newContainer(sandboxID, specutils.ContainerTypeSandbox, swap(v))
+		return newContainer(sandboxID, specutils.ContainerdContainerTypeSandbox, swap(v))
 	}
 	for _, tc := range []struct {
 		name string
@@ -278,7 +278,7 @@ func TestPodMemorySwapMax(t *testing.T) {
 	}{
 		{name:"only-pause", containers:[]*Container{pause}, want:-1},
 		{name:"only-pause-with-limit", containers:[]*Container{sandboxWithSwap("2048")}, want:2048},
-		{name:"not-a-pod", containers:[]*Container{newContainer(sandboxID, specutils.ContainerTypeContainer, nil), app("a", noSwap)}, want:-1},
+		{name:"not-a-pod", containers:[]*Container{newContainer(sandboxID, specutils.ContainerdContainerTypeContainer, nil), app("a", noSwap)}, want:-1},
 		{name:"no-swap", containers:[]*Container{pause, app("a", noSwap), app("b", swap("0"))}, want:0},
 		{name:"sum", containers:[]*Container{pause, app("a", swap("1024")), app("b", swap("4096")), app("c", noSwap)}, want:5120},
 		{name:"one-unlimited", containers:[]*Container{pause, app("a", noSwap), app("b", swap("max"))}, want:-1},
