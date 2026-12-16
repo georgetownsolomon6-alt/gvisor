@@ -229,7 +229,12 @@ func (c *cgroupSystemd) SetMemorySwapMax(swap int64) error {
 		return err
 	}
 	defer conn.Close()
-	if err := conn.SetUnitPropertiesContext(ctx, c.unitName(), true /* runtime */, newProp("MemorySwapMax", prop)); err != nil {
+	if err := conn.SetUnitPropertiesContext(
+		ctx,
+		c.unitName(),
+		true /* runtime */,
+		newProp("MemorySwapMax", prop),
+	); err != nil {
 		var derr dbus.Error
 		if errors.As(err, &derr) && derr.Name == "org.freedesktop.systemd1.NoSuchUnit" {
 			return fmt.Errorf("setting MemorySwapMax of systemd unit %q: %w: %w", c.unitName(), os.ErrNotExist, err)
