@@ -39,13 +39,13 @@ import (
 )
 
 const (
-	subtreeControl    = "cgroup.subtree_control"
-	controllersFile   = "cgroup.controllers"
-	cgroup2Key        = "cgroup2"
+	subtreeControl      = "cgroup.subtree_control"
+	controllersFile     = "cgroup.controllers"
+	cgroup2Key          = "cgroup2"
 	memoryLimitCgroup   = "memory.max"
 	memorySwapMaxCgroup = "memory.swap.max"
-	cpuLimitCgroup    = "cpu.max"
-	maxLimitStr       = "max"
+	cpuLimitCgroup      = "cpu.max"
+	maxLimitStr         = "max"
 )
 
 // DefaultCPUPeriod is the CFS period used when the OCI spec sets none, in
@@ -668,7 +668,6 @@ func setMemorySwap(spec *specs.LinuxResources, path string) error {
 	}
 	return nil
 }
-
 
 // MemorySwapMax returns the memory.swap.max requested by res and whether
 // the spec explicitly sets a swap limit. Unified takes precedence because
