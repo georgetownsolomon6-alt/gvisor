@@ -980,7 +980,6 @@ func checkGoferMaxProcsEnv(t *testing.T, pid int, wantProcs string) {
 	}
 }
 
-
 const mib = 1 << 20
 
 func swapRes(v string) *specs.LinuxResources {
@@ -1153,7 +1152,6 @@ func TestNoRootPodMemorySwap(t *testing.T) {
 	p.checkSwap("after raising sandbox ceiling", fmt.Sprint(1*mib))
 }
 
-
 func TestPodMemorySwapConcurrentUpdates(t *testing.T) {
 	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
 	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
@@ -1178,7 +1176,7 @@ func TestPodMemorySwapConcurrentUpdates(t *testing.T) {
 		}
 		p.checkSwap(
 			fmt.Sprintf("after concurrent update round %d", round),
-			fmt.Sprint((limits[0]+limits[1])),
+			fmt.Sprint((limits[0] + limits[1])),
 		)
 	}
 }
