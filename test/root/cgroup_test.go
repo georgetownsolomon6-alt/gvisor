@@ -1180,4 +1180,3 @@ func TestPodMemorySwapConcurrentUpdates(t *testing.T) {
 		)
 	}
 }
-
