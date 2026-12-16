@@ -827,16 +827,48 @@ func TestMemorySwapMax(t *testing.T) {
 		{name: "no-memory", res: &specs.LinuxResources{}},
 		{name: "limit-only", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024)}}},
 		{name: "swap-zero-is-unset", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(0)}}},
-		{name: "swap-equal-to-limit", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1024)}}, want: 0, wantOK: true},
-		{name: "swap-above-limit", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1280)}}, want: 256, wantOK: true},
-		{name: "swap-unlimited", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(-1)}}, want: -1, wantOK: true},
+		{
+			name: "swap-equal-to-limit",
+			res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1024)}},
+			want: 0, wantOK: true,
+		},
+		{
+			name: "swap-above-limit",
+			res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1280)}},
+			want: 256, wantOK: true,
+		},
+		{
+			name: "swap-unlimited",
+			res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(-1)}},
+			want: -1, wantOK: true,
+		},
 		{name: "swap-without-limit", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Swap: ptr(1024)}}, wantErr: true},
-		{name: "swap-unlimited-without-limit", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Swap: ptr(-1)}}, wantErr: true},
-		{name: "unified-zero", res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "0"}}, want: 0, wantOK: true},
-		{name: "unified-max", res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "max"}}, want: -1, wantOK: true},
+		{
+			name: "swap-unlimited-without-limit",
+			res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Swap: ptr(-1)}},
+			wantErr: true,
+		},
+		{
+			name: "unified-zero",
+			res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "0"}},
+			want: 0, wantOK: true,
+		},
+		{
+			name: "unified-max",
+			res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "max"}},
+			want: -1, wantOK: true,
+		},
 		{name: "unified-over-structured", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1024)}, Unified: map[string]string{"memory.swap.max": "4096"}}, want: 4096, wantOK: true},
-		{name: "unified-invalid", res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "lots"}}, wantErr: true},
-		{name: "unified-negative", res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "-1"}}, wantErr: true},
+		{
+			name: "unified-invalid",
+			res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "lots"}},
+			wantErr: true,
+		},
+		{
+			name: "unified-negative",
+			res: &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "-1"}},
+			wantErr: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok, err := MemorySwapMax(tc.res)
