@@ -846,8 +846,10 @@ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error
 			return fmt.Errorf("sandbox cannot be nil")
 		}
 
-		if _, _, err := cgroup.MemorySwapMax(res); err != nil {
-			return fmt.Errorf("invalid swap limit: %w", err)
+		if cgroup.IsOnlyV2() {
+			if _, _, err := cgroup.MemorySwapMax(res); err != nil {
+				return fmt.Errorf("invalid swap limit: %w", err)
+			}
 		}
 
 		if c.Sandbox.IsRootContainer(c.ID) {
