@@ -109,7 +109,7 @@ jobs:
           echo "::error::system.slice does not expose the memory controller to child units." >&2
           exit 1
         fi
-        probe="${slice}/.gvisor-noswap-systemd-probe-$"
+        probe="${slice}/.gvisor-noswap-systemd-probe-${BASHPID}"
         mkdir "${probe}"
         trap 'rmdir "${probe}" 2>/dev/null || true' EXIT
         if [[ ! -e "${probe}/memory.swap.max" ]]; then
