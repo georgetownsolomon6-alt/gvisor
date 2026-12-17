@@ -330,17 +330,16 @@ func TestStopRootSandboxBeforeDestroy(t *testing.T) {
 	}
 }
 
-
 func TestStartWithSandboxSwapLimit(t *testing.T) {
 	startFailure := errors.New("workload startup failed")
 	for _, tc := range []struct {
-		name       string
-		rootless   bool
-		apply      bool
-		applyErr   error
-		startErr   error
-		wantStart  bool
-		wantErr    error
+		name      string
+		rootless  bool
+		apply     bool
+		applyErr  error
+		startErr  error
+		wantStart bool
+		wantErr   error
 	}{
 		{
 			name:      "rootless permission error continues startup",
