@@ -530,7 +530,7 @@ func markSandboxCgroupResourcesPending(rootDir, sandboxID string) error {
 	if err != nil {
 		return fmt.Errorf("creating sandbox cgroup reconciliation marker: %w", err)
 	}
-	if _, err := f.Write([]byte("pending\\n")); err != nil {
+	if _, err := f.Write([]byte("pending\n")); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("writing sandbox cgroup reconciliation marker: %w", err)
 	}
