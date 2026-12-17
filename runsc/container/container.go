@@ -2587,7 +2587,7 @@ func adjustSandboxMemorySwapLocked(s *sandbox.Sandbox, rootDir string) error {
 		return err
 	}
 	log.Debugf("Setting memory.swap.max of sandbox %q to %d", s.ID, swap)
-	if err := s.CgroupJSON.Cgroup.SetMemorySwapMax(swap); err != nil {
+	if err := s.CgroupJSON.SetMemorySwapMax(swap); err != nil {
 		// A missing cgroup v2 control file means the host does not expose swap
 		// accounting. No aggregate can be enforced there, so clear the marker.
 		if errors.Is(err, os.ErrNotExist) {
