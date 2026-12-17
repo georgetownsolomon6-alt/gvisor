@@ -1441,7 +1441,6 @@ func TestPodMemorySwapReconcilesFailedDestroy(t *testing.T) {
 	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
 
 	app := p.containers[1]
-	originalCgroup := app.Sandbox.CgroupJSON
 	failingCgroup, _ := newFailingSwapCgroup(t)
 	app.Sandbox.CgroupJSON = failingCgroup
 	if err := app.Destroy(); err == nil {
@@ -1449,7 +1448,6 @@ func TestPodMemorySwapReconcilesFailedDestroy(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "is a directory") {
 		t.Fatalf("Destroy() failed for an unexpected reason: %v", err)
 	}
-	app.Sandbox.CgroupJSON = originalCgroup
 
 	if _, err := runsccontainer.Load(
 		app.Saver.RootDir,
