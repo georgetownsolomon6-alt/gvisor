@@ -557,7 +557,10 @@ func markSandboxCgroupResourcesPending(rootDir, sandboxID string) error {
 // resource lock.
 func clearSandboxCgroupResourcesPending(rootDir, sandboxID string) error {
 	path := sandboxCgroupResourcesPendingPath(rootDir, sandboxID)
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return fmt.Errorf("removing sandbox cgroup reconciliation marker: %w", err)
 	}
 	lockDir := filepath.Dir(path)
