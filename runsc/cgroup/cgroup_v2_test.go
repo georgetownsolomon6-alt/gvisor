@@ -970,3 +970,31 @@ func TestSystemdMemorySwapUnifiedOverride(t *testing.T) {
 		t.Errorf("got %d unlimited MemorySwapMax properties, want exactly one", maxSwapProps)
 	}
 }
+
+func TestInstallPrecreatedCgroupHonorsUnifiedMemorySwapMax(t *testing.T) {
+	dir := t.TempDir()
+	cgPath := filepath.Join(dir, "precreated")
+	if err := os.MkdirAll(cgPath, 0755); err != nil {
+		t.Fatalf("MkdirAll(): %v", err)
+	}
+	swapFile := filepath.Join(cgPath, memorySwapMaxCgroup)
+	if err := os.WriteFile(swapFile, []byte("max"), 0644); err != nil {
+		t.Fatalf("WriteFile(): %v", err)
+	}
+	limit, swap := int64(1024), int64(2048)
+	cg := &cgroupV2{Mountpoint: dir, Path: "precreated"}
+	res := &specs.LinuxResources{
+		Memory:  &specs.LinuxMemory{Limit: &limit, Swap: &swap},
+		Unified: map[string]string{memorySwapMaxCgroup: "4096"},
+	}
+	if err := cg.Install(res); err != nil {
+		t.Fatalf("Install(): %v", err)
+	}
+	got, err := os.ReadFile(swapFile)
+	if err != nil {
+		t.Fatalf("ReadFile(): %v", err)
+	}
+	if strings.TrimSpace(string(got)) != "4096" {
+		t.Errorf("memory.swap.max = %q, want unified override 4096", got)
+	}
+}
