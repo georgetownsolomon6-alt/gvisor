@@ -892,7 +892,12 @@ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error
 			err = adjustSandboxMemorySwap(c.Sandbox, c.Saver.RootDir)
 		}
 		if err != nil {
-			return handleCgroupInstallErr(conf, "sandbox swap limit", err)
+			if handledErr := handleCgroupInstallErr(conf, "sandbox swap limit", err); handledErr != nil {
+				if swapLockHeld {
+					return fmt.Errorf("container resource state was saved but sandbox swap reconciliation remains pending: %w", handledErr)
+				}
+				return handledErr
+			}
 		}
 	}
 	return nil
@@ -1380,7 +1385,7 @@ func (c *Container) Destroy() error {
 			// Deletion already succeeded. Keep the pending marker if the cgroup
 			// write fails; a later lifecycle operation will retry reconciliation.
 			if err := adjustSandboxMemorySwapLocked(sb, c.Saver.RootDir); err != nil {
-				err = fmt.Errorf("adjusting sandbox swap limit: %w", err)
+				err = fmt.Errorf("container state was deleted but sandbox swap reconciliation remains pending: %w", err)
 				log.Warningf("Sandbox %q: %v", sb.ID, err)
 				errs = append(errs, err.Error())
 			}
