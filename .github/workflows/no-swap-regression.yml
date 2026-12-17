@@ -25,49 +25,58 @@ jobs:
       with:
         persist-credentials: false
 
-    # The integration tests must exercise a real cgroup v2 memory.swap.max
-    # control. Fail rather than silently accepting Go tests that skip when the
-    # runner does not expose the required controller/accounting interface.
-    - name: Require writable cgroup v2 memory and swap controls
+    # Select a writable parent whose children receive memory.swap.max.
+    # The cgroup mount root itself may be a special root with no swap control
+    # file; the hosted runner's system.slice is normally the delegated parent.
+    - id: cgroup
+      name: Find a cgroup v2 parent with swap accounting
       run: |
-        sudo bash -euo pipefail <<'EOF'
-        echo "Kernel: $(uname -r)"
-        echo "Kernel command line: $(cat /proc/cmdline)"
-        echo "Process cgroup: $(cat /proc/self/cgroup)"
-        echo "Cgroup mount: $(findmnt -no TARGET,OPTIONS /sys/fs/cgroup)"
-        echo "Root controllers: $(cat /sys/fs/cgroup/cgroup.controllers)"
-        echo "Root subtree controllers: $(cat /sys/fs/cgroup/cgroup.subtree_control)"
-        runner_cgroup="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)"
-        runner_cgroup_path="/sys/fs/cgroup${runner_cgroup}"
-        echo "Runner cgroup path: ${runner_cgroup_path}"
-        if [[ -e "${runner_cgroup_path}/memory.swap.max" ]]; then
-          echo "Runner cgroup memory.swap.max: $(cat "${runner_cgroup_path}/memory.swap.max")"
-        else
-          echo "Runner cgroup memory.swap.max: unavailable"
-        fi
-        echo "Visible memory.swap.max files:"
-        find /sys/fs/cgroup -maxdepth 6 -name memory.swap.max -print 2>/dev/null | head -20 || true
+        parent="$(sudo bash -euo pipefail <<'EOF'
         if [[ "$(stat -fc %T /sys/fs/cgroup)" != "cgroup2fs" ]]; then
-          echo "::error::The runner is not using cgroup v2."
+          echo "::error::The runner is not using cgroup v2." >&2
           exit 1
         fi
         grep -qw memory /sys/fs/cgroup/cgroup.controllers || {
-          echo "::error::The cgroup v2 memory controller is unavailable."
+          echo "::error::The cgroup v2 memory controller is unavailable." >&2
           exit 1
         }
         grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || {
-          echo "::error::The cgroup v2 memory controller is not enabled for child cgroups."
+          echo "::error::The cgroup v2 memory controller is not enabled for child cgroups." >&2
           exit 1
         }
-        test -e /sys/fs/cgroup/memory.swap.max || {
-          echo "::error::The runner does not expose memory.swap.max."
-          exit 1
-        }
-        test -w /sys/fs/cgroup || {
-          echo "::error::The runner cannot create test cgroups."
-          exit 1
-        }
+
+        runner_cgroup="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)"
+        runner_parent="$(dirname "${runner_cgroup}")"
+        for candidate in "${runner_parent}" "${runner_cgroup}" /system.slice /user.slice /; do
+          candidate="${candidate%/}"
+          [[ -n "${candidate}" ]] || candidate="/"
+          if [[ "${candidate}" == "/" ]]; then
+            path=/sys/fs/cgroup
+          else
+            path="/sys/fs/cgroup${candidate}"
+          fi
+          [[ -e "${path}/memory.swap.max" ]] || continue
+          [[ -e "${path}/cgroup.subtree_control" ]] || continue
+          grep -qw memory "${path}/cgroup.subtree_control" || continue
+          test -w "${path}" || continue
+
+          probe="${path}/.gvisor-noswap-preflight-$"
+          if ! mkdir "${probe}"; then
+            continue
+          fi
+          if [[ -e "${probe}/memory.swap.max" ]]; then
+            rmdir "${probe}"
+            printf '%s\n' "${candidate}"
+            exit 0
+          fi
+          rmdir "${probe}"
+        done
+        echo "::error::No writable cgroup v2 parent exposes memory.swap.max to child cgroups." >&2
+        exit 1
         EOF
+        )"
+        echo "Using cgroup parent: ${parent}"
+        echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
 
     # These focused package tests include cgroup v2 parsing/application,
     # systemd MemorySwapMax property mapping, and the independent-process
@@ -83,5 +92,7 @@ jobs:
     # reconciliation. root-tests installs the candidate runtime and runs the
     # test binary with the privileges required to create cgroups.
     - name: Run live NoSwap aggregation regressions
+      env:
+        GVISOR_TEST_CGROUP_PARENT: ${{ steps.cgroup.outputs.parent }}
       run: |
         make root-tests ARGS='-test.run=^(TestPodMemorySwap|TestNoRootPodMemorySwap)'
