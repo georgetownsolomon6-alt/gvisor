@@ -589,26 +589,6 @@ func InstallSubcontainerCompatDir(cg Cgroup, res *specs.LinuxResources) error {
 // CgroupJSON is a wrapper for Cgroup that can be encoded to JSON.
 type CgroupJSON struct {
 	Cgroup Cgroup
-
-	// memorySwapMaxForTest allows tests to inject cgroup write failures without
-	// replacing Cgroup with a value that cannot be serialized.
-	memorySwapMaxForTest func(int64) error
-}
-
-// SetMemorySwapMax applies a sandbox swap limit through the wrapped cgroup.
-func (c *CgroupJSON) SetMemorySwapMax(swap int64) error {
-	if c.memorySwapMaxForTest != nil {
-		return c.memorySwapMaxForTest(swap)
-	}
-	if c.Cgroup == nil {
-		return errors.New("cgroup is nil")
-	}
-	return c.Cgroup.SetMemorySwapMax(swap)
-}
-
-// SetMemorySwapMaxForTest sets a test-only hook for injecting cgroup write failures.
-func (c *CgroupJSON) SetMemorySwapMaxForTest(fn func(int64) error) {
-	c.memorySwapMaxForTest = fn
 }
 
 type cgroupJSONv1 struct {
