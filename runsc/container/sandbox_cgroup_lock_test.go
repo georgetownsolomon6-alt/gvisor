@@ -140,3 +140,35 @@ func TestSandboxCgroupResourceLockSerializesProcesses(t *testing.T) {
 		t.Fatalf("helper process: %v stderr=%s", err, stderr.String())
 	}
 }
+
+func TestSandboxCgroupResourcePendingMarker(t *testing.T) {
+	rootDir := t.TempDir()
+	const sandboxID = "pending-marker-sandbox"
+	unlock, err := lockSandboxCgroupResources(rootDir, sandboxID)
+	if err != nil {
+		t.Fatalf("lockSandboxCgroupResources(): %v", err)
+	}
+	defer func() {
+		if err := unlock(); err != nil {
+			t.Errorf("unlock(): %v", err)
+		}
+	}()
+
+	marker := sandboxCgroupResourcesPendingPath(rootDir, sandboxID)
+	if err := markSandboxCgroupResourcesPending(rootDir, sandboxID); err != nil {
+		t.Fatalf("markSandboxCgroupResourcesPending(): %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("pending marker not durable: %v", err)
+	}
+	// Re-marking is idempotent while a prior operation remains pending.
+	if err := markSandboxCgroupResourcesPending(rootDir, sandboxID); err != nil {
+		t.Fatalf("second markSandboxCgroupResourcesPending(): %v", err)
+	}
+	if err := clearSandboxCgroupResourcesPending(rootDir, sandboxID); err != nil {
+		t.Fatalf("clearSandboxCgroupResourcesPending(): %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("pending marker still exists, stat error = %v", err)
+	}
+}
