@@ -109,32 +109,20 @@ jobs:
           echo "::error::system.slice does not expose the memory controller to child units." >&2
           exit 1
         fi
-        probe="${slice}/.gvisor-noswap-systemd-probe-$"
+        probe="${slice}/.gvisor-noswap-systemd-probe-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
         mkdir "${probe}"
+        trap 'rmdir "${probe}" 2>/dev/null || true' EXIT
         if [[ ! -e "${probe}/memory.swap.max" ]]; then
-          rmdir "${probe}"
           echo "::error::systemd child scopes do not expose memory.swap.max." >&2
           exit 1
         fi
-        rmdir "${probe}"
         EOF
 
     - name: Run live systemd MemorySwapMax integration
       env:
         GVISOR_TEST_SYSTEMD_CGROUP: "1"
       run: |
-        make sudo TARGETS='//runsc/cgroup:cgroup_test' ARGS=-test.run=TestSystemdMemorySwapMaxIntegration
-
-    # This executes the real root-level cgroup v2 tests against runsc. The
-    # regex selects all NoSwap tests, including concurrent goroutine updates,
-    # independent runsc processes, NoRoot pods, and failed-update/delete
-    # reconciliation. root-tests installs the candidate runtime and runs the
-    # test binary with the privileges required to create cgroups.
-    - name: Run live NoSwap aggregation regressions
-      env:
-        GVISOR_TEST_CGROUP_PARENT: ${{ steps.cgroup.outputs.parent }}
-      run: |
-        make root-tests ARGS='-test.run="Test.*PodMemorySwap"'
+        make sudo TARGETS='//runsc/cgroup:cgroup_test' ARGS='-test.run=TestSystemdMemorySwapMaxIntegration -test.v'
 
 
     # This executes the real root-level cgroup v2 tests against runsc. The
