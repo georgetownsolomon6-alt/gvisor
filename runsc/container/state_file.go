@@ -15,6 +15,7 @@
 package container
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -499,6 +500,76 @@ func lockSandboxCgroupResources(rootDir, sandboxID string) (func() error, error)
 		return nil, fmt.Errorf("acquiring sandbox cgroup resource lock %q: %w", lockPath, err)
 	}
 	return lock.Unlock, nil
+}
+
+// sandboxCgroupResourcesPendingPath returns a per-sandbox durable marker path.
+// The sandbox ID is hex-encoded so it cannot introduce path separators.
+func sandboxCgroupResourcesPendingPath(rootDir, sandboxID string) string {
+	return filepath.Join(
+		rootDir,
+		".sandbox-cgroup-locks",
+		hex.EncodeToString([]byte(sandboxID))+".pending",
+	)
+}
+
+// markSandboxCgroupResourcesPending records that container metadata may have
+// changed without the sandbox cgroup aggregate being updated. The caller must
+// hold the sandbox cgroup resource lock. The marker is durable before the
+// metadata mutation begins, so a process crash leaves evidence for the next
+// lifecycle operation to reconcile.
+func markSandboxCgroupResourcesPending(rootDir, sandboxID string) error {
+	lockDir := filepath.Join(rootDir, ".sandbox-cgroup-locks")
+	if err := os.MkdirAll(lockDir, 0700); err != nil {
+		return fmt.Errorf("creating sandbox cgroup lock directory: %w", err)
+	}
+	path := sandboxCgroupResourcesPendingPath(rootDir, sandboxID)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("creating sandbox cgroup reconciliation marker: %w", err)
+	}
+	if _, err := f.Write([]byte("pending\\n")); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("writing sandbox cgroup reconciliation marker: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("syncing sandbox cgroup reconciliation marker: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing sandbox cgroup reconciliation marker: %w", err)
+	}
+	dir, err := os.Open(lockDir)
+	if err != nil {
+		return fmt.Errorf("opening sandbox cgroup lock directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("syncing sandbox cgroup lock directory: %w", err)
+	}
+	return nil
+}
+
+// clearSandboxCgroupResourcesPending removes the durable marker after a
+// successful aggregate update. The caller must hold the sandbox cgroup
+// resource lock.
+func clearSandboxCgroupResourcesPending(rootDir, sandboxID string) error {
+	path := sandboxCgroupResourcesPendingPath(rootDir, sandboxID)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing sandbox cgroup reconciliation marker: %w", err)
+	}
+	lockDir := filepath.Dir(path)
+	dir, err := os.Open(lockDir)
+	if err != nil {
+		return fmt.Errorf("opening sandbox cgroup lock directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("syncing sandbox cgroup lock directory: %w", err)
+	}
+	return nil
 }
 
 // Destroy deletes all state created by the stateFile. It may be called with the
