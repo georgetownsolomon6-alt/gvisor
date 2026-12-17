@@ -1273,6 +1273,42 @@ func (c *Container) HostPIDs() ([]int, error) {
 	return []int{pid}, nil
 }
 
+// preserveRootSandboxStateAfterStopError reports whether root container state
+// must be retained after a failed sandbox stop. If liveness cannot be checked,
+// it fails closed and preserves state so child containers cannot lose their
+// pod identity and accidentally remove the aggregate swap limit.
+func preserveRootSandboxStateAfterStopError(isRunning func() (bool, error), stopErr error) error {
+	if stopErr == nil {
+		return nil
+	}
+	if isRunning == nil {
+		return fmt.Errorf("cannot verify sandbox termination; preserving root container state and swap reconciliation marker: %w", stopErr)
+	}
+	running, statusErr := isRunning()
+	if statusErr != nil {
+		return fmt.Errorf("cannot verify sandbox termination; preserving root container state and swap reconciliation marker: %w", errors.Join(stopErr, statusErr))
+	}
+	if running {
+		return fmt.Errorf("sandbox remains running; preserving root container state and swap reconciliation marker: %w", stopErr)
+	}
+	return nil
+}
+
+// stopRootSandboxBeforeDestroy stops a root sandbox and only destroys its
+// persisted state after termination is confirmed. It returns the stop error,
+// any state-destruction error, and a preservation error separately so callers
+// can retain the existing best-effort cleanup behavior after safe termination.
+func stopRootSandboxBeforeDestroy(stop func() error, isRunning func() (bool, error), destroyState func() error) (stopErr, destroyErr, preserveErr error) {
+	stopErr = stop()
+	if stopErr != nil {
+		if preserveErr = preserveRootSandboxStateAfterStopError(isRunning, stopErr); preserveErr != nil {
+			return stopErr, nil, preserveErr
+		}
+	}
+	destroyErr = destroyState()
+	return stopErr, destroyErr, nil
+}
+
 // Destroy stops all processes and frees all resources associated with the
 // container.
 func (c *Container) Destroy() error {
@@ -1318,16 +1354,39 @@ func (c *Container) Destroy() error {
 	// do our best to perform all of the cleanups. Hence, we keep a slice
 	// of errors return their concatenation.
 	var errs []string
-	if err := c.stop(); err != nil {
-		err = fmt.Errorf("stopping container: %v", err)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
-	}
-
-	if err := c.Saver.Destroy(); err != nil {
-		err = fmt.Errorf("deleting container state files: %v", err)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
+	if sb != nil && sb.IsRootContainer(c.ID) {
+		// A failed root teardown must not delete the root metadata while the
+		// sandbox may still be running. Child lifecycle operations use this
+		// metadata to recognize the pod and compute its aggregate swap limit.
+		// Keep both the metadata and any pending reconciliation marker until
+		// sandbox termination is confirmed. The helper is also tested directly
+		// to verify that state destruction cannot run before that confirmation.
+		stopErr, destroyErr, preserveErr := stopRootSandboxBeforeDestroy(c.stop, sb.IsRunning, c.Saver.Destroy)
+		if preserveErr != nil {
+			log.Warningf("%v", preserveErr)
+			return preserveErr
+		}
+		if stopErr != nil {
+			err := fmt.Errorf("stopping container: %v", stopErr)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
+		if destroyErr != nil {
+			err := fmt.Errorf("deleting container state files: %v", destroyErr)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
+	} else {
+		if stopErr := c.stop(); stopErr != nil {
+			err := fmt.Errorf("stopping container: %v", stopErr)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
+		if err := c.Saver.Destroy(); err != nil {
+			err = fmt.Errorf("deleting container state files: %v", err)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
 	}
 
 	// Clean up self-backed filestore files created in their respective mounts.
@@ -2571,6 +2630,23 @@ func adjustSandboxMemorySwap(s *sandbox.Sandbox, rootDir string) error {
 	return adjustSandboxMemorySwapLocked(s, rootDir)
 }
 
+// sandboxCgroupMissingSwapControl distinguishes a missing memory.swap.max
+// control file in an existing cgroup from a missing sandbox cgroup directory.
+// Only the former means the host does not expose swap accounting.
+func sandboxCgroupMissingSwapControl(cgroupPath string, writeErr error) (bool, error) {
+	if !errors.Is(writeErr, os.ErrNotExist) {
+		return false, nil
+	}
+	info, err := os.Stat(cgroupPath)
+	if err != nil {
+		return false, fmt.Errorf("sandbox cgroup directory %q is unavailable: %w", cgroupPath, err)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("sandbox cgroup path %q is not a directory", cgroupPath)
+	}
+	return true, nil
+}
+
 // adjustSandboxMemorySwapLocked recomputes and applies the aggregate while the
 // caller holds the sandbox cgroup resource lock. A pending marker is removed
 // only after the cgroup reflects the current authoritative metadata.
@@ -2588,10 +2664,16 @@ func adjustSandboxMemorySwapLocked(s *sandbox.Sandbox, rootDir string) error {
 	}
 	log.Debugf("Setting memory.swap.max of sandbox %q to %d", s.ID, swap)
 	if err := s.CgroupJSON.Cgroup.SetMemorySwapMax(swap); err != nil {
-		// A missing cgroup v2 control file means the host does not expose swap
-		// accounting. No aggregate can be enforced there, so clear the marker.
-		if errors.Is(err, os.ErrNotExist) {
-			log.Debugf("Skipping memory.swap.max of sandbox %q: %v", s.ID, err)
+		// ENOENT is an unsupported swap control only when the sandbox cgroup
+		// directory itself still exists. A missing cgroup directory is a
+		// lifecycle or state error and must not be silently treated as a host
+		// without swap accounting.
+		unsupported, checkErr := sandboxCgroupMissingSwapControl(s.CgroupJSON.Cgroup.MakePath(""), err)
+		if checkErr != nil {
+			return fmt.Errorf("setting memory.swap.max of sandbox %q: %w (original write error: %v)", s.ID, checkErr, err)
+		}
+		if unsupported {
+			log.Debugf("Skipping memory.swap.max of sandbox %q: control file is unavailable in existing cgroup: %v", s.ID, err)
 			if clearErr := clearSandboxCgroupResourcesPending(rootDir, s.ID); clearErr != nil {
 				return clearErr
 			}

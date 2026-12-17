@@ -17,9 +17,12 @@ package container
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -170,5 +173,155 @@ func TestSandboxCgroupResourcePendingMarker(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("pending marker still exists, stat error = %v", err)
+	}
+}
+
+func TestPreserveRootSandboxStateAfterStopError(t *testing.T) {
+	stopErr := errors.New("sandbox stop failed")
+	statusErr := errors.New("sandbox liveness could not be checked")
+
+	for _, tc := range []struct {
+		name        string
+		isRunning   func() (bool, error)
+		wantErr     bool
+		wantMessage string
+	}{
+		{
+			name: "running sandbox preserves root state",
+			isRunning: func() (bool, error) {
+				return true, nil
+			},
+			wantErr:     true,
+			wantMessage: "sandbox remains running",
+		},
+		{
+			name: "unknown sandbox state preserves root state",
+			isRunning: func() (bool, error) {
+				return false, statusErr
+			},
+			wantErr:     true,
+			wantMessage: "cannot verify sandbox termination",
+		},
+		{
+			name: "stopped sandbox allows cleanup",
+			isRunning: func() (bool, error) {
+				return false, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := preserveRootSandboxStateAfterStopError(tc.isRunning, stopErr)
+			if (got != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error=%t", got, tc.wantErr)
+			}
+			if got != nil {
+				if !errors.Is(got, stopErr) {
+					t.Errorf("error %v does not wrap stop error", got)
+				}
+				if !strings.Contains(got.Error(), tc.wantMessage) {
+					t.Errorf("error = %q, want message containing %q", got, tc.wantMessage)
+				}
+			}
+		})
+	}
+}
+
+func TestSandboxCgroupMissingSwapControl(t *testing.T) {
+	existingCgroup := t.TempDir()
+	if unsupported, err := sandboxCgroupMissingSwapControl(existingCgroup, os.ErrNotExist); err != nil || !unsupported {
+		t.Fatalf("existing cgroup with missing control: unsupported=%t err=%v, want true, nil", unsupported, err)
+	}
+
+	missingCgroup := filepath.Join(t.TempDir(), "removed-sandbox-cgroup")
+	if unsupported, err := sandboxCgroupMissingSwapControl(missingCgroup, os.ErrNotExist); err == nil || unsupported {
+		t.Fatalf("missing cgroup directory: unsupported=%t err=%v, want false and error", unsupported, err)
+	}
+
+	if unsupported, err := sandboxCgroupMissingSwapControl(existingCgroup, errors.New("permission denied")); err != nil || unsupported {
+		t.Fatalf("non-ENOENT write error: unsupported=%t err=%v, want false, nil", unsupported, err)
+	}
+}
+
+// TestStopRootSandboxBeforeDestroy verifies the stop-before-state-delete
+// sequencing used by Container.Destroy. State deletion must not run while the
+// sandbox is running or when its liveness cannot be established.
+func TestStopRootSandboxBeforeDestroy(t *testing.T) {
+	stopErr := errors.New("sandbox stop failed")
+	statusErr := errors.New("sandbox liveness unavailable")
+
+	for _, tc := range []struct {
+		name          string
+		isRunning     func() (bool, error)
+		wantPreserve  bool
+		wantDestroyed bool
+	}{
+		{
+			name:         "running sandbox preserves state and pending marker",
+			isRunning:    func() (bool, error) { return true, nil },
+			wantPreserve: true,
+		},
+		{
+			name:         "unknown sandbox state preserves state and pending marker",
+			isRunning:    func() (bool, error) { return false, statusErr },
+			wantPreserve: true,
+		},
+		{
+			name:          "confirmed termination allows state cleanup",
+			isRunning:     func() (bool, error) { return false, nil },
+			wantDestroyed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			const sandboxID = "root-sandbox"
+			if err := markSandboxCgroupResourcesPending(rootDir, sandboxID); err != nil {
+				t.Fatalf("mark pending: %v", err)
+			}
+			marker := sandboxCgroupResourcesPendingPath(rootDir, sandboxID)
+			statePath := filepath.Join(rootDir, "root-state")
+			if err := os.WriteFile(statePath, []byte("state"), 0600); err != nil {
+				t.Fatalf("write root state: %v", err)
+			}
+
+			destroyCalls := 0
+			stopGot, destroyGot, preserveGot := stopRootSandboxBeforeDestroy(
+				func() error { return stopErr },
+				tc.isRunning,
+				func() error {
+					destroyCalls++
+					return os.Remove(statePath)
+				},
+			)
+			if !errors.Is(stopGot, stopErr) {
+				t.Errorf("stop error = %v, want %v", stopGot, stopErr)
+			}
+			if tc.wantPreserve {
+				if preserveGot == nil {
+					t.Fatal("preservation error = nil, want an error")
+				}
+				if destroyCalls != 0 {
+					t.Fatalf("state destruction called %d times, want 0", destroyCalls)
+				}
+				if _, err := os.Stat(statePath); err != nil {
+					t.Errorf("root state was not preserved: %v", err)
+				}
+				if _, err := os.Stat(marker); err != nil {
+					t.Errorf("pending marker was not preserved: %v", err)
+				}
+				if destroyGot != nil {
+					t.Errorf("state destruction error = %v, want nil", destroyGot)
+				}
+				return
+			}
+			if preserveGot != nil {
+				t.Fatalf("preservation error = %v, want nil", preserveGot)
+			}
+			if !tc.wantDestroyed || destroyCalls != 1 {
+				t.Fatalf("state destruction calls = %d, want 1", destroyCalls)
+			}
+			if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+				t.Errorf("root state still exists or stat failed unexpectedly: %v", err)
+			}
+		})
 	}
 }
