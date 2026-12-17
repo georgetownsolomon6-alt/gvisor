@@ -814,6 +814,29 @@ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
 // Update sets the resources of a running container as configured.
 func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error {
 	log.Debugf("Set resources for container, cid: %s", c.ID)
+
+	// Always acquire the sandbox resource lock before the per-container state
+	// lock. The pending marker makes an interrupted state/cgroup update
+	// recoverable by the next start, update, or delete operation.
+	shouldAdjustSwap := c.Sandbox != nil &&
+		(!c.Sandbox.IsRootContainer(c.ID) || c.Sandbox.NoRootContainer ||
+			specutils.SpecContainerType(c.Spec) == specutils.ContainerTypeSandbox)
+	swapLockHeld := shouldAdjustSwap && c.Sandbox.CgroupJSON.Cgroup != nil && cgroup.IsOnlyV2()
+	if swapLockHeld {
+		unlock, err := lockSandboxCgroupResources(c.Saver.RootDir, c.Sandbox.ID)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := unlock(); err != nil {
+				log.Warningf("Releasing sandbox cgroup resource lock for %q: %v", c.Sandbox.ID, err)
+			}
+		}()
+		if err := markSandboxCgroupResourcesPending(c.Saver.RootDir, c.Sandbox.ID); err != nil {
+			return err
+		}
+	}
+
 	if err := c.modify(func() error {
 		if err := c.requireStatus("set resources for", Created, Running); err != nil {
 			return err
@@ -849,14 +872,24 @@ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error
 		c.Spec.Linux.Resources = res
 		return nil
 	}); err != nil {
+		if swapLockHeld {
+			// The metadata mutation did not commit. Reconcile the authoritative
+			// saved state before clearing the durable pending marker.
+			if reconcileErr := adjustSandboxMemorySwapLocked(c.Sandbox, c.Saver.RootDir); reconcileErr != nil {
+				return fmt.Errorf("%w; restoring sandbox swap aggregate also failed: %v", err, reconcileErr)
+			}
+		}
 		return err
 	}
 
-	// Recompute outside the per-container state lock. The sandbox lock protects
-	// the complete state snapshot, aggregation, and cgroup write.
-	isRoot := c.Sandbox.IsRootContainer(c.ID)
-	if !isRoot || c.Sandbox.NoRootContainer || specutils.SpecContainerType(c.Spec) == specutils.ContainerTypeSandbox {
-		if err := adjustSandboxMemorySwap(c.Sandbox, c.Saver.RootDir); err != nil {
+	if shouldAdjustSwap {
+		var err error
+		if swapLockHeld {
+			err = adjustSandboxMemorySwapLocked(c.Sandbox, c.Saver.RootDir)
+		} else {
+			err = adjustSandboxMemorySwap(c.Sandbox, c.Saver.RootDir)
+		}
+		if err != nil {
 			return handleCgroupInstallErr(conf, "sandbox swap limit", err)
 		}
 	}
@@ -1239,6 +1272,28 @@ func (c *Container) Destroy() error {
 	c.requireAllowWrite()
 	log.Debugf("Destroy container, cid: %s", c.ID)
 
+	// Teardown uses the same lock order as Update: sandbox resource lock first,
+	// then the individual container state lock. This prevents a root teardown
+	// from racing with an aggregate write and avoids lock-order inversion.
+	sb := c.Sandbox
+	swapLockHeld := sb != nil && sb.CgroupJSON.Cgroup != nil && cgroup.IsOnlyV2()
+	if swapLockHeld {
+		unlock, err := lockSandboxCgroupResources(c.Saver.RootDir, sb.ID)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := unlock(); err != nil {
+				log.Warningf("Releasing sandbox cgroup resource lock for %q: %v", sb.ID, err)
+			}
+		}()
+		if !specutils.IsRootContainer(c.Spec) {
+			if err := markSandboxCgroupResourcesPending(c.Saver.RootDir, sb.ID); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := c.Saver.lock(); err != nil {
 		return err
 	}
@@ -1246,9 +1301,6 @@ func (c *Container) Destroy() error {
 		c.Saver.UnlockOrDie()
 		_ = c.Saver.close()
 	}()
-
-	// Stored for later use as stop() sets c.Sandbox to nil.
-	sb := c.Sandbox
 
 	// We must perform the following cleanup steps:
 	//	* stop the container and gofer processes,
@@ -1322,11 +1374,16 @@ func (c *Container) Destroy() error {
 		if err := adjustSandboxOOMScoreAdj(sb, c.Spec, c.Saver.RootDir, true); err != nil {
 			errs = append(errs, err.Error())
 		}
-		if !specutils.IsRootContainer(c.Spec) {
-			// Deletion already succeeded. A concurrent sandbox teardown must not
-			// make container deletion fail solely because the cgroup disappeared.
-			if err := adjustSandboxMemorySwap(sb, c.Saver.RootDir); err != nil {
+		if !specutils.IsRootContainer(c.Spec) && swapLockHeld {
+			// Deletion already succeeded. Keep the pending marker if the cgroup
+			// write fails; a later lifecycle operation will retry reconciliation.
+			if err := adjustSandboxMemorySwapLocked(sb, c.Saver.RootDir); err != nil {
 				log.Warningf("Adjusting the swap limit of sandbox %q: %v", sb.ID, err)
+			}
+		} else if specutils.IsRootContainer(c.Spec) && swapLockHeld {
+			// The sandbox cgroup has been torn down with its root container.
+			if err := clearSandboxCgroupResourcesPending(c.Saver.RootDir, sb.ID); err != nil {
+				log.Warningf("Clearing swap reconciliation marker for destroyed sandbox %q: %v", sb.ID, err)
 			}
 		}
 	}
@@ -2502,7 +2559,16 @@ func adjustSandboxMemorySwap(s *sandbox.Sandbox, rootDir string) error {
 			log.Warningf("Releasing sandbox cgroup resource lock for %q: %v", s.ID, err)
 		}
 	}()
+	return adjustSandboxMemorySwapLocked(s, rootDir)
+}
 
+// adjustSandboxMemorySwapLocked recomputes and applies the aggregate while the
+// caller holds the sandbox cgroup resource lock. A pending marker is removed
+// only after the cgroup reflects the current authoritative metadata.
+func adjustSandboxMemorySwapLocked(s *sandbox.Sandbox, rootDir string) error {
+	if s == nil || s.CgroupJSON.Cgroup == nil || !cgroup.IsOnlyV2() {
+		return nil
+	}
 	containers, err := LoadSandbox(rootDir, s.ID, LoadOpts{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("loading sandbox containers: %w", err)
@@ -2513,12 +2579,19 @@ func adjustSandboxMemorySwap(s *sandbox.Sandbox, rootDir string) error {
 	}
 	log.Debugf("Setting memory.swap.max of sandbox %q to %d", s.ID, swap)
 	if err := s.CgroupJSON.Cgroup.SetMemorySwapMax(swap); err != nil {
-		// The host may not expose swap accounting.
+		// A missing cgroup v2 control file means the host does not expose swap
+		// accounting. No aggregate can be enforced there, so clear the marker.
 		if errors.Is(err, os.ErrNotExist) {
 			log.Debugf("Skipping memory.swap.max of sandbox %q: %v", s.ID, err)
+			if clearErr := clearSandboxCgroupResourcesPending(rootDir, s.ID); clearErr != nil {
+				return clearErr
+			}
 			return nil
 		}
 		return fmt.Errorf("setting memory.swap.max of sandbox %q: %w", s.ID, err)
+	}
+	if err := clearSandboxCgroupResourcesPending(rootDir, s.ID); err != nil {
+		return err
 	}
 	return nil
 }
