@@ -1249,3 +1249,123 @@ func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
 		t.Fatalf("pending reconciliation marker still exists, stat error = %v", err)
 	}
 }
+
+func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
+	const (
+		helperEnv    = "GVISOR_SWAP_UPDATE_HELPER"
+		rootEnv      = "GVISOR_SWAP_UPDATE_ROOT"
+		sandboxEnv   = "GVISOR_SWAP_UPDATE_SANDBOX"
+		containerEnv = "GVISOR_SWAP_UPDATE_CONTAINER"
+		valueEnv     = "GVISOR_SWAP_UPDATE_VALUE"
+		readyEnv     = "GVISOR_SWAP_UPDATE_READY"
+		releaseEnv   = "GVISOR_SWAP_UPDATE_RELEASE"
+	)
+	if os.Getenv(helperEnv) == "1" {
+		rootDir := os.Getenv(rootEnv)
+		readyPath := os.Getenv(readyEnv)
+		releasePath := os.Getenv(releaseEnv)
+		if err := os.WriteFile(readyPath, []byte("ready"), 0600); err != nil {
+			t.Fatalf("writing ready marker: %v", err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if _, err := os.Stat(releasePath); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for parent release")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		conf := testutil.TestConfig(t)
+		conf.RootDir = rootDir
+		c, err := runsccontainer.Load(
+			rootDir,
+			runsccontainer.FullID{
+				SandboxID:   os.Getenv(sandboxEnv),
+				ContainerID: os.Getenv(containerEnv),
+			},
+			runsccontainer.LoadOpts{Exact: true, SkipCheck: true},
+		)
+		if err != nil {
+			t.Fatalf("loading container in helper process: %v", err)
+		}
+		if err := c.Update(conf, swapRes(os.Getenv(valueEnv))); err != nil {
+			t.Fatalf("updating container in helper process: %v", err)
+		}
+		return
+	}
+
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes("0")}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	readyDir := t.TempDir()
+	releasePath := filepath.Join(readyDir, "release")
+	type child struct {
+		cmd    *exec.Cmd
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	}
+	children := make([]*child, 0, 2)
+	values := []string{fmt.Sprint(3 * mib), fmt.Sprint(5 * mib)}
+	for i, value := range values {
+		c := &child{}
+		c.cmd = exec.Command(os.Args[0], "-test.run=^TestPodMemorySwapConcurrentProcesses$")
+		c.cmd.Stdout = &c.stdout
+		c.cmd.Stderr = &c.stderr
+		readyPath := filepath.Join(readyDir, fmt.Sprintf("ready-%d", i))
+		c.cmd.Env = append(os.Environ(),
+			helperEnv+"=1",
+			rootEnv+"="+p.containers[0].Saver.RootDir,
+			sandboxEnv+"="+p.containers[0].ID,
+			containerEnv+"="+p.containers[i+1].ID,
+			valueEnv+"="+value,
+			readyEnv+"="+readyPath,
+			releaseEnv+"="+releasePath,
+		)
+		if err := c.cmd.Start(); err != nil {
+			t.Fatalf("starting helper process %d: %v", i, err)
+		}
+		children = append(children, c)
+	}
+
+	// Wait until both independent test processes are ready before allowing
+	// either one to update its container.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		allReady := true
+		for i := range children {
+			if _, err := os.Stat(filepath.Join(readyDir, fmt.Sprintf("ready-%d", i))); err != nil {
+				allReady = false
+				break
+			}
+		}
+		if allReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			for _, c := range children {
+				_ = c.cmd.Process.Kill()
+				_ = c.cmd.Wait()
+			}
+			t.Fatal("timed out waiting for independent update processes")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.WriteFile(releasePath, []byte("release"), 0600); err != nil {
+		for _, c := range children {
+			_ = c.cmd.Process.Kill()
+			_ = c.cmd.Wait()
+		}
+		t.Fatalf("releasing update processes: %v", err)
+	}
+	for i, c := range children {
+		if err := c.cmd.Wait(); err != nil {
+			t.Fatalf("helper process %d failed: %v; stdout=%s stderr=%s", i, err, c.stdout.String(), c.stderr.String())
+		}
+	}
+	p.checkSwap("after concurrent independent-process updates", fmt.Sprint(8*mib))
+}
