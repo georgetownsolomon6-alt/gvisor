@@ -23,6 +23,8 @@ cgroup_root="$(mktemp -d /tmp/gvisor-cgroup2.XXXXXX)"
 mount -t cgroup2 -o nsdelegate cgroup2 "${cgroup_root}"
 
 echo "=== Delegated cgroup namespace ==="
+id
+awk '/^CapEff:/ { print "Effective capabilities: " $2 }' /proc/self/status
 cat /proc/self/cgroup
 findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS "${cgroup_root}"
 cat "${cgroup_root}/cgroup.controllers"
