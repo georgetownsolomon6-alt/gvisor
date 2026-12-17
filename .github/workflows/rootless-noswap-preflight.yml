@@ -165,7 +165,8 @@ jobs:
             /usr/bin/unshare -UrCm /usr/bin/bash "${helper}"
 
           echo "PASS: an unprivileged service created a delegated cgroup namespace and a sandbox child with memory.swap.max."
-\n      - name: Diagnose delegated cgroup namespace support
+
+      - name: Diagnose delegated cgroup namespace support
         shell: bash
         run: |
           set -uo pipefail
