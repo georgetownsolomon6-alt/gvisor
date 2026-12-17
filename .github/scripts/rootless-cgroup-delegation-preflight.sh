@@ -19,29 +19,28 @@ set -euo pipefail
 # rooted at that delegation. The caller must place this process in the
 # delegated cgroup before executing it.
 mount --make-rprivate /
-mkdir -p /sys/fs/cgroup
-umount /sys/fs/cgroup 2>/dev/null || true
-mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup
+cgroup_root="$(mktemp -d /tmp/gvisor-cgroup2.XXXXXX)"
+mount -t cgroup2 -o nsdelegate cgroup2 "${cgroup_root}"
 
 echo "=== Delegated cgroup namespace ==="
 cat /proc/self/cgroup
-findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS /sys/fs/cgroup
-cat /sys/fs/cgroup/cgroup.controllers
+findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS "${cgroup_root}"
+cat "${cgroup_root}/cgroup.controllers"
 
 # The delegated root must be empty before it can distribute domain controllers.
-mkdir /sys/fs/cgroup/runner
-echo "$$" > /sys/fs/cgroup/runner/cgroup.procs
+mkdir "${cgroup_root}/runner"
+echo "$$" > "${cgroup_root}/runner/cgroup.procs"
 
-controllers="$(cat /sys/fs/cgroup/cgroup.controllers)"
+controllers="$(cat "${cgroup_root}/cgroup.controllers")"
 enable=""
 for controller in ${controllers}; do
   enable="${enable}+${controller} "
 done
-printf '%s\n' "${enable}" > /sys/fs/cgroup/cgroup.subtree_control
+printf '%s\\n' "${enable}" > "${cgroup_root}/cgroup.subtree_control"
 
 # This is the same sibling layout runsc uses when its CgroupsPath is relative
 # to the current cgroup namespace root.
-mkdir /sys/fs/cgroup/sandbox
-test -e /sys/fs/cgroup/sandbox/memory.swap.max
-printf 'DELEGATED_CGROUP_PARENT=%s\n' "$(cat /proc/self/cgroup)"
-printf 'SANDBOX_SWAP_CONTROL=%s\n' "/sys/fs/cgroup/sandbox/memory.swap.max"
+mkdir "${cgroup_root}/sandbox"
+test -e "${cgroup_root}/sandbox/memory.swap.max"
+printf 'DELEGATED_CGROUP_PARENT=%s\\n' "$(cat /proc/self/cgroup)"
+printf 'SANDBOX_SWAP_CONTROL=%s\\n' "${cgroup_root}/sandbox/memory.swap.max"
