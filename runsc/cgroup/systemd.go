@@ -234,10 +234,9 @@ func (c *cgroupSystemd) SetMemorySwapMax(swap int64) error {
 		true, /* runtime */
 		newProp("MemorySwapMax", prop),
 	); err != nil {
-		var derr dbus.Error
-		if errors.As(err, &derr) && derr.Name == "org.freedesktop.systemd1.NoSuchUnit" {
-			return fmt.Errorf("setting MemorySwapMax of systemd unit %q: %w: %w", c.unitName(), os.ErrNotExist, err)
-		}
+		// Do not translate NoSuchUnit to os.ErrNotExist: callers use that
+		// sentinel to identify a missing kernel memory.swap.max control file,
+		// which is a different and intentionally ignored condition.
 		return fmt.Errorf("setting MemorySwapMax of systemd unit %q: %w", c.unitName(), err)
 	}
 	return nil
