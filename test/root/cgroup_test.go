@@ -17,6 +17,7 @@ package root
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1074,6 +1075,18 @@ func startSwapPod(t *testing.T, podSpecs []*specs.Spec, ids []string, noRootCont
 	return p
 }
 
+type failingSwapMaxCgroup struct {
+	cgroup.Cgroup
+	err error
+}
+
+func (c *failingSwapMaxCgroup) SetMemorySwapMax(swap int64) error {
+	if c.err != nil {
+		return c.err
+	}
+	return c.Cgroup.SetMemorySwapMax(swap)
+}
+
 func (p *swapPod) checkSwap(when, want string) {
 	p.t.Helper()
 	data, err := os.ReadFile(p.swapFile)
@@ -1178,5 +1191,61 @@ func TestPodMemorySwapConcurrentUpdates(t *testing.T) {
 			fmt.Sprintf("after concurrent update round %d", round),
 			fmt.Sprint((limits[0] + limits[1])),
 		)
+	}
+}
+
+// TestPodMemorySwapReconcilesFailedUpdate verifies that a failed cgroup write
+// does not erase evidence that persisted metadata needs reconciliation, and
+// that a later update repairs the aggregate.
+func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	app := p.containers[1]
+	realCgroup := app.Sandbox.CgroupJSON.Cgroup
+	failingCgroup := &failingSwapMaxCgroup{
+		Cgroup: realCgroup,
+		err:    errors.New("injected memory.swap.max write failure"),
+	}
+	app.Sandbox.CgroupJSON.Cgroup = failingCgroup
+	newResources := swapRes(fmt.Sprint(4 * mib))
+	if err := app.Update(p.conf, newResources); err == nil {
+		t.Fatal("Update() succeeded despite injected cgroup write failure")
+	}
+
+	// State is committed first, but the durable marker records that cgroup
+	// enforcement still needs to catch up.
+	saved, err := runsccontainer.Load(
+		app.Saver.RootDir,
+		runsccontainer.FullID{SandboxID: p.containers[0].ID, ContainerID: app.ID},
+		runsccontainer.LoadOpts{Exact: true, ReadOnly: true},
+	)
+	if err != nil {
+		t.Fatalf("loading committed container state: %v", err)
+	}
+	if got := saved.Spec.Linux.Resources.Unified["memory.swap.max"]; got != fmt.Sprint(4*mib) {
+		t.Fatalf("persisted memory.swap.max = %q, want %d", got, 4*mib)
+	}
+
+	marker := filepath.Join(
+		app.Saver.RootDir,
+		".sandbox-cgroup-locks",
+		hex.EncodeToString([]byte(p.containers[0].ID))+".pending",
+	)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("pending reconciliation marker missing after failed write: %v", err)
+	}
+
+	// A subsequent update retries reconciliation against the authoritative
+	// saved state and removes the marker only after the write succeeds.
+	failingCgroup.err = nil
+	if err := app.Update(p.conf, newResources); err != nil {
+		t.Fatalf("retrying Update() after restoring cgroup writes: %v", err)
+	}
+	p.checkSwap("after retrying failed update", fmt.Sprint(6*mib))
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("pending reconciliation marker still exists, stat error = %v", err)
 	}
 }
