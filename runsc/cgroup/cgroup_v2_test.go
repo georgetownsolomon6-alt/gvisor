@@ -933,7 +933,7 @@ func TestSystemdMemorySwapUnifiedOverride(t *testing.T) {
 	var swapProps []uint64
 	for _, prop := range props {
 		if prop.Name == "MemorySwapMax" {
-			value, ok := prop.Value.(uint64)
+			value, ok := prop.Value.Value().(uint64)
 			if !ok {
 				t.Fatalf("MemorySwapMax property has type %T, want uint64", prop.Value)
 			}
@@ -952,9 +952,21 @@ func TestSystemdMemorySwapUnifiedOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resourceProps(max): %v", err)
 	}
+	maxSwapProps := 0
 	for _, prop := range props {
-		if prop.Name == "MemorySwapMax" && prop.Value != ^uint64(0) {
-			t.Errorf("unlimited MemorySwapMax = %v, want UINT64_MAX", prop.Value)
+		if prop.Name != "MemorySwapMax" {
+			continue
 		}
+		maxSwapProps++
+		value, ok := prop.Value.Value().(uint64)
+		if !ok {
+			t.Fatalf("unlimited MemorySwapMax property has type %T, want uint64", prop.Value.Value())
+		}
+		if value != ^uint64(0) {
+			t.Errorf("unlimited MemorySwapMax = %d, want UINT64_MAX", value)
+		}
+	}
+	if maxSwapProps != 1 {
+		t.Errorf("got %d unlimited MemorySwapMax properties, want exactly one", maxSwapProps)
 	}
 }
