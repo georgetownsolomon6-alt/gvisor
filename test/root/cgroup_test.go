@@ -1369,3 +1369,46 @@ func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
 	}
 	p.checkSwap("after concurrent independent-process updates", fmt.Sprint(8*mib))
 }
+
+func TestPodMemorySwapReconcilesFailedDestroy(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(3 * mib))}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	app := p.containers[1]
+	realCgroup := app.Sandbox.CgroupJSON.Cgroup
+	app.Sandbox.CgroupJSON.Cgroup = &failingSwapMaxCgroup{
+		Cgroup: realCgroup,
+		err:    errors.New("injected memory.swap.max write failure"),
+	}
+	if err := app.Destroy(); err != nil {
+		t.Fatalf("Destroy() returned error after best-effort aggregate failure: %v", err)
+	}
+
+	if _, err := runsccontainer.Load(
+		app.Saver.RootDir,
+		runsccontainer.FullID{SandboxID: p.containers[0].ID, ContainerID: app.ID},
+		runsccontainer.LoadOpts{Exact: true, ReadOnly: true},
+	); !os.IsNotExist(err) {
+		t.Fatalf("destroyed container state still exists, load error = %v", err)
+	}
+	marker := filepath.Join(
+		app.Saver.RootDir,
+		".sandbox-cgroup-locks",
+		hex.EncodeToString([]byte(p.containers[0].ID))+".pending",
+	)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("pending reconciliation marker missing after failed destroy update: %v", err)
+	}
+
+	// The remaining application container performs the next reconciliation.
+	remaining := p.containers[2]
+	if err := remaining.Update(p.conf, swapRes(fmt.Sprint(3*mib))); err != nil {
+		t.Fatalf("reconciling aggregate after failed destroy update: %v", err)
+	}
+	p.checkSwap("after reconciling failed destroy update", fmt.Sprint(3*mib))
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("pending reconciliation marker still exists, stat error = %v", err)
+	}
+}
