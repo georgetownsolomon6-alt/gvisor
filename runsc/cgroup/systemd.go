@@ -419,8 +419,9 @@ func newProp(name string, units any) systemdDbus.Property {
 
 // resourceProps returns the unit properties that apply `res`.
 func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.Property, error) {
-	var resProps []systemdDbus.Property
-	for controllerName, ctrlr := range controllers2 {
+\tvar resProps []systemdDbus.Property
+\t_, unifiedSwapOverride := res.Unified[memorySwapMaxCgroup]
+\tfor controllerName, ctrlr := range controllers2 {
 		// First check if our controller is found in the system.
 		found := false
 		for _, knownController := range c.Controllers {
@@ -434,7 +435,12 @@ func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.
 			if err != nil {
 				return nil, err
 			}
-			resProps = append(resProps, props...)
+			for _, prop := range props {
+				if unifiedSwapOverride && prop.Name == "MemorySwapMax" {
+					continue
+				}
+				resProps = append(resProps, prop)
+			}
 			continue
 		}
 		if ctrlr.optional() {
@@ -449,19 +455,17 @@ func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.
 	// resources. systemd has no generic equivalent, so explicitly translate
 	// memory.swap.max to its MemorySwapMax unit property, preserving the same
 	// override precedence on both drivers.
-	if res != nil {
-		if _, ok := res.Unified[memorySwapMaxCgroup]; ok {
-			swap, set, err := MemorySwapMax(res)
-			if err != nil {
-				return nil, err
+	if unifiedSwapOverride {
+		swap, set, err := MemorySwapMax(res)
+		if err != nil {
+			return nil, err
+		}
+		if set {
+			value := ^uint64(0)
+			if swap >= 0 {
+				value = uint64(swap)
 			}
-			if set {
-				value := ^uint64(0)
-				if swap >= 0 {
-					value = uint64(swap)
-				}
-				resProps = append(resProps, newProp("MemorySwapMax", value))
-			}
+			resProps = append(resProps, newProp("MemorySwapMax", value))
 		}
 	}
 	return resProps, nil
