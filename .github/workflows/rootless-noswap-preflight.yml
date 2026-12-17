@@ -27,7 +27,7 @@ permissions:
 jobs:
   rootless-preflight:
     name: Rootless namespace and cgroup prerequisites
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
       - name: Check rootless OCI prerequisites without elevated privileges
