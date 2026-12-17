@@ -140,6 +140,23 @@ jobs:
 
           echo "PASS: basic user-namespace and cgroup swap-permission prerequisites are present. Full OCI cgroup setup remains to be tested."
 
+      - name: Prepare subordinate user and group IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+          user="$(id -un)"
+          if ! grep -q "^\${user}:" /etc/subuid; then
+            echo "\${user}:600000:65536" | sudo tee -a /etc/subuid >/dev/null
+          fi
+          if ! grep -q "^\${user}:" /etc/subgid; then
+            echo "\${user}:600000:65536" | sudo tee -a /etc/subgid >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install -y uidmap
+          command -v newuidmap
+          command -v newgidmap
+          echo "Subordinate IDs prepared for \${user}."
+
       - name: Verify writable delegated cgroup v2 subtree
         shell: bash
         run: |
@@ -166,7 +183,7 @@ jobs:
             --property=Group="${gid}" \
             --property=MemoryAccounting=yes \
             --property=CPUAccounting=yes \
-            /usr/bin/unshare --user --map-user="${uid}" --map-group="${gid}" --cgroup --mount /usr/bin/bash "${helper}"
+            /usr/bin/unshare --user --map-auto --map-root-user --cgroup --mount /usr/bin/bash "${helper}"
 
           echo "PASS: an unprivileged service created a delegated cgroup namespace and a sandbox child with memory.swap.max."
 
