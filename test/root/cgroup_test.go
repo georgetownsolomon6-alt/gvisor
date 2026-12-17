@@ -988,6 +988,41 @@ func swapRes(v string) *specs.LinuxResources {
 	return &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": v}}
 }
 
+// newFailingSwapCgroup creates a filesystem-backed cgroup v2 object whose
+// memory.swap.max control is deliberately a directory. The real cgroup v2
+// writer therefore returns EISDIR, while CgroupJSON remains serializable.
+func newFailingSwapCgroup(t *testing.T) (cgroup.CgroupJSON, string) {
+	t.Helper()
+	root := t.TempDir()
+	groupPath := filepath.Join(root, "sandbox")
+	if err := os.Mkdir(groupPath, 0755); err != nil {
+		t.Fatalf("creating fake cgroup directory: %v", err)
+	}
+	swapPath := filepath.Join(groupPath, "memory.swap.max")
+	if err := os.Mkdir(swapPath, 0755); err != nil {
+		t.Fatalf("creating failing memory.swap.max control: %v", err)
+	}
+	data := []byte(fmt.Sprintf(
+		`{"cgroupv2":{"mountpoint":%q,"path":"sandbox"}}`,
+		root,
+	))
+	var cg cgroup.CgroupJSON
+	if err := json.Unmarshal(data, &cg); err != nil {
+		t.Fatalf("creating fake cgroup JSON: %v", err)
+	}
+	return cg, swapPath
+}
+
+func makeSwapCgroupWritable(t *testing.T, swapPath string) {
+	t.Helper()
+	if err := os.Remove(swapPath); err != nil {
+		t.Fatalf("removing failing swap control: %v", err)
+	}
+	if err := os.WriteFile(swapPath, []byte("max"), 0644); err != nil {
+		t.Fatalf("creating writable swap control: %v", err)
+	}
+}
+
 // swapPod represents a CRI pod whose application containers all run in the
 // sandbox cgroup.
 type swapPod struct {
@@ -1201,20 +1236,15 @@ func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
 	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
 
 	app := p.containers[1]
-	injectedErr := errors.New("injected memory.swap.max write failure")
-	failSwapWrite := true
-	app.Sandbox.CgroupJSON.SetMemorySwapMaxForTest(func(swap int64) error {
-		if failSwapWrite {
-			return injectedErr
-		}
-		return app.Sandbox.CgroupJSON.Cgroup.SetMemorySwapMax(swap)
-	})
+	originalCgroup := app.Sandbox.CgroupJSON
+	failingCgroup, fakeSwapPath := newFailingSwapCgroup(t)
+	app.Sandbox.CgroupJSON = failingCgroup
 	newResources := swapRes(fmt.Sprint(4 * mib))
 	updateErr := app.Update(p.conf, newResources)
 	if updateErr == nil {
 		t.Fatal("Update() succeeded despite injected cgroup write failure")
 	}
-	if !strings.Contains(updateErr.Error(), "injected memory.swap.max write failure") {
+	if !strings.Contains(updateErr.Error(), "is a directory") {
 		t.Fatalf("Update() failed for an unexpected reason: %v", updateErr)
 	}
 
@@ -1248,14 +1278,25 @@ func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
 
 	// A subsequent update retries reconciliation against the authoritative
 	// saved state and removes the marker only after the write succeeds.
-	failSwapWrite = false
+	makeSwapCgroupWritable(t, fakeSwapPath)
 	if err := app.Update(p.conf, newResources); err != nil {
 		t.Fatalf("retrying Update() after restoring cgroup writes: %v", err)
 	}
-	p.checkSwap("after retrying failed update", fmt.Sprint(6*mib))
+	if data, err := os.ReadFile(fakeSwapPath); err != nil {
+		t.Fatalf("reading recovered fake swap control: %v", err)
+	} else if got := strings.TrimSpace(string(data)); got != fmt.Sprint(6*mib) {
+		t.Fatalf("recovered fake memory.swap.max = %q, want %d", got, 6*mib)
+	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("pending reconciliation marker still exists, stat error = %v", err)
 	}
+
+	// Restore the real sandbox cgroup in both memory and persisted state.
+	app.Sandbox.CgroupJSON = originalCgroup
+	if err := app.Update(p.conf, newResources); err != nil {
+		t.Fatalf("restoring real sandbox cgroup state: %v", err)
+	}
+	p.checkSwap("after restoring real sandbox cgroup", fmt.Sprint(6*mib))
 }
 
 func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
@@ -1400,12 +1441,15 @@ func TestPodMemorySwapReconcilesFailedDestroy(t *testing.T) {
 	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
 
 	app := p.containers[1]
-	app.Sandbox.CgroupJSON.SetMemorySwapMaxForTest(func(int64) error {
-		return errors.New("injected memory.swap.max write failure")
-	})
+	originalCgroup := app.Sandbox.CgroupJSON
+	failingCgroup, _ := newFailingSwapCgroup(t)
+	app.Sandbox.CgroupJSON = failingCgroup
 	if err := app.Destroy(); err == nil {
 		t.Fatal("Destroy() succeeded despite failed sandbox swap reconciliation")
+	} else if !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("Destroy() failed for an unexpected reason: %v", err)
 	}
+	app.Sandbox.CgroupJSON = originalCgroup
 
 	if _, err := runsccontainer.Load(
 		app.Saver.RootDir,
