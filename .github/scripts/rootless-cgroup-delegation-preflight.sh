@@ -31,12 +31,21 @@ cat "${cgroup_root}/cgroup.controllers"
 mkdir "${cgroup_root}/runner"
 echo "$$" > "${cgroup_root}/runner/cgroup.procs"
 
+# cpuset delegation requires the parent masks to be initialized before
+# enabling the controller. Copy the effective CPU and memory-node masks.
+if [[ -e "${cgroup_root}/cpuset.cpus" ]]; then
+  cpus="$(cat "${cgroup_root}/cpuset.cpus.effective")"
+  mems="$(cat "${cgroup_root}/cpuset.mems.effective")"
+  echo "Delegated cpuset CPUs: ${cpus}; memory nodes: ${mems}"
+  [[ -z "${cpus}" ]] || printf '%s\n' "${cpus}" > "${cgroup_root}/cpuset.cpus"
+  [[ -z "${mems}" ]] || printf '%s\n' "${mems}" > "${cgroup_root}/cpuset.mems"
+fi
+
 controllers="$(cat "${cgroup_root}/cgroup.controllers")"
-enable=""
 for controller in ${controllers}; do
-  enable="${enable}+${controller} "
+  echo "Enabling delegated controller: ${controller}"
+  printf '+%s\n' "${controller}" > "${cgroup_root}/cgroup.subtree_control"
 done
-printf '%s\n' "${enable}" > "${cgroup_root}/cgroup.subtree_control"
 
 # This is the same sibling layout runsc uses when its CgroupsPath is relative
 # to the current cgroup namespace root.
