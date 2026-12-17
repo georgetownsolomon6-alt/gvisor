@@ -15,6 +15,7 @@ name: Rootless NoSwap preflight
       - rootless-noswap-startup-regression
     paths:
       - ".github/workflows/rootless-noswap-preflight.yml"
+      - ".github/scripts/**"
       - "runsc/container/**"
       - "runsc/cgroup/**"
 
