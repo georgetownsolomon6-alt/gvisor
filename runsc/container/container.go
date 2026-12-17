@@ -1294,6 +1294,21 @@ func preserveRootSandboxStateAfterStopError(isRunning func() (bool, error), stop
 	return nil
 }
 
+// stopRootSandboxBeforeDestroy stops a root sandbox and only destroys its
+// persisted state after termination is confirmed. It returns the stop error,
+// any state-destruction error, and a preservation error separately so callers
+// can retain the existing best-effort cleanup behavior after safe termination.
+func stopRootSandboxBeforeDestroy(stop func() error, isRunning func() (bool, error), destroyState func() error) (stopErr, destroyErr, preserveErr error) {
+	stopErr = stop()
+	if stopErr != nil {
+		if preserveErr = preserveRootSandboxStateAfterStopError(isRunning, stopErr); preserveErr != nil {
+			return stopErr, nil, preserveErr
+		}
+	}
+	destroyErr = destroyState()
+	return stopErr, destroyErr, nil
+}
+
 // Destroy stops all processes and frees all resources associated with the
 // container.
 func (c *Container) Destroy() error {
@@ -1339,27 +1354,39 @@ func (c *Container) Destroy() error {
 	// do our best to perform all of the cleanups. Hence, we keep a slice
 	// of errors return their concatenation.
 	var errs []string
-	if stopErr := c.stop(); stopErr != nil {
-		if sb != nil && sb.IsRootContainer(c.ID) {
-			// A failed root teardown must not delete the root metadata while the
-			// sandbox may still be running. Child lifecycle operations use this
-			// metadata to recognize the pod and compute its aggregate swap limit.
-			// Keep both the metadata and any pending reconciliation marker until
-			// sandbox termination is confirmed.
-			if preserveErr := preserveRootSandboxStateAfterStopError(sb.IsRunning, stopErr); preserveErr != nil {
-				log.Warningf("%v", preserveErr)
-				return preserveErr
-			}
+	if sb != nil && sb.IsRootContainer(c.ID) {
+		// A failed root teardown must not delete the root metadata while the
+		// sandbox may still be running. Child lifecycle operations use this
+		// metadata to recognize the pod and compute its aggregate swap limit.
+		// Keep both the metadata and any pending reconciliation marker until
+		// sandbox termination is confirmed. The helper is also tested directly
+		// to verify that state destruction cannot run before that confirmation.
+		stopErr, destroyErr, preserveErr := stopRootSandboxBeforeDestroy(c.stop, sb.IsRunning, c.Saver.Destroy)
+		if preserveErr != nil {
+			log.Warningf("%v", preserveErr)
+			return preserveErr
 		}
-		err := fmt.Errorf("stopping container: %v", stopErr)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
-	}
-
-	if err := c.Saver.Destroy(); err != nil {
-		err = fmt.Errorf("deleting container state files: %v", err)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
+		if stopErr != nil {
+			err := fmt.Errorf("stopping container: %v", stopErr)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
+		if destroyErr != nil {
+			err := fmt.Errorf("deleting container state files: %v", destroyErr)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
+	} else {
+		if stopErr := c.stop(); stopErr != nil {
+			err := fmt.Errorf("stopping container: %v", stopErr)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
+		if err := c.Saver.Destroy(); err != nil {
+			err = fmt.Errorf("deleting container state files: %v", err)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
 	}
 
 	// Clean up self-backed filestore files created in their respective mounts.
