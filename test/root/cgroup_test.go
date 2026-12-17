@@ -1220,8 +1220,12 @@ func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
 	}
 	app.Sandbox.CgroupJSON.Cgroup = failingCgroup
 	newResources := swapRes(fmt.Sprint(4 * mib))
-	if err := app.Update(p.conf, newResources); err == nil {
+	updateErr := app.Update(p.conf, newResources)
+	if updateErr == nil {
 		t.Fatal("Update() succeeded despite injected cgroup write failure")
+	}
+	if !strings.Contains(updateErr.Error(), "injected memory.swap.max write failure") {
+		t.Fatalf("Update() failed for an unexpected reason: %v", updateErr)
 	}
 
 	// State is committed first, but the durable marker records that cgroup
@@ -1235,7 +1239,12 @@ func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
 		t.Fatalf("loading committed container state: %v", err)
 	}
 	if got := saved.Spec.Linux.Resources.Unified["memory.swap.max"]; got != fmt.Sprint(4*mib) {
-		t.Fatalf("persisted memory.swap.max = %q, want %d", got, 4*mib)
+		var savedResource any
+		if saved.Spec.Linux != nil {
+			savedResource = saved.Spec.Linux.Resources
+		}
+		t.Fatalf("persisted memory.swap.max = %q, want %d; Update() error=%v; loaded sandbox=%q container=%q resources=%#v; in-memory resources=%#v",
+			got, 4*mib, updateErr, saved.Sandbox.ID, saved.ID, savedResource, app.Spec.Linux.Resources)
 	}
 
 	marker := filepath.Join(
@@ -1357,11 +1366,14 @@ func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			for _, c := range children {
+			var diagnostics strings.Builder
+			for i, c := range children {
 				_ = c.cmd.Process.Kill()
-				_ = c.cmd.Wait()
+				waitErr := c.cmd.Wait()
+				fmt.Fprintf(&diagnostics, "helper %d wait=%v stdout=%s stderr=%s\\n",
+					i, waitErr, c.stdout.String(), c.stderr.String())
 			}
-			t.Fatal("timed out waiting for independent update processes")
+			t.Fatalf("timed out waiting for independent update processes: %s", diagnostics.String())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
