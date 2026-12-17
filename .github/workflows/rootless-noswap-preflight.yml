@@ -198,7 +198,7 @@ jobs:
             uid="$2"
             gid="$3"
             helper="$4"
-            echo "$" > "$parent/cgroup.procs"
+            printf '%s\\n' "$BASHPID" > "$parent/cgroup.procs"
             exec setpriv --reuid="$uid" --regid="$gid" --clear-groups unshare -UrCm bash "$helper"
           ' _ "$delegated" "$uid" "$gid" "$GITHUB_WORKSPACE/.github/scripts/rootless-cgroup-delegation-preflight.sh"
 
