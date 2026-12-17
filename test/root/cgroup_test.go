@@ -1337,14 +1337,14 @@ func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
 	// either one to update its container.
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		allReady := true
+		childrenReady := true
 		for i := range children {
 			if _, err := os.Stat(filepath.Join(readyDir, fmt.Sprintf("ready-%d", i))); err != nil {
-				allReady = false
+				childrenReady = false
 				break
 			}
 		}
-		if allReady {
+		if childrenReady {
 			break
 		}
 		if time.Now().After(deadline) {
