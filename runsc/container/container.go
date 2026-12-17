@@ -1378,7 +1378,9 @@ func (c *Container) Destroy() error {
 			// Deletion already succeeded. Keep the pending marker if the cgroup
 			// write fails; a later lifecycle operation will retry reconciliation.
 			if err := adjustSandboxMemorySwapLocked(sb, c.Saver.RootDir); err != nil {
-				log.Warningf("Adjusting the swap limit of sandbox %q: %v", sb.ID, err)
+				err = fmt.Errorf("adjusting sandbox swap limit: %w", err)
+				log.Warningf("Sandbox %q: %v", sb.ID, err)
+				errs = append(errs, err.Error())
 			}
 		} else if specutils.IsRootContainer(c.Spec) && swapLockHeld {
 			// The sandbox cgroup has been torn down with its root container.
