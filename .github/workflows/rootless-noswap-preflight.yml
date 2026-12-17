@@ -133,3 +133,38 @@ jobs:
           fi
 
           echo "PASS: basic user-namespace and cgroup swap-permission prerequisites are present. Full OCI cgroup setup remains to be tested."
+
+      - name: Diagnose delegated cgroup namespace support
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "=== User + cgroup namespace ==="
+          if unshare -UrC sh -c '
+            echo "uid=$(id -u)"
+            echo "cgroup namespace view:"
+            cat /proc/self/cgroup
+            echo "cgroup2 mount:"
+            findmnt -no FSTYPE,ROOT,TARGET,OPTIONS -t cgroup2
+          '; then
+            echo "PASS: unprivileged user and cgroup namespaces can be created."
+          else
+            echo "::warning::The runner cannot create a combined unprivileged user/cgroup namespace."
+          fi
+
+          echo
+          echo "=== User-namespace cgroup2 mount ==="
+          mount_dir="$(mktemp -d "${RUNNER_TEMP}/gvisor-cgroupns.XXXXXX")"
+          if unshare -UrCm sh -c '
+            set -eu
+            mount --make-rprivate /
+            mkdir -p "$1"
+            mount -t cgroup2 -o nsdelegate cgroup2 "$1"
+            echo "Mounted cgroup2 view:"
+            findmnt -no FSTYPE,ROOT,TARGET,OPTIONS "$1"
+            cat "$1/cgroup.controllers"
+          ' sh "$mount_dir"; then
+            echo "PASS: cgroup2 can be mounted from an unprivileged user namespace."
+          else
+            echo "::warning::The runner cannot mount a delegated cgroup2 view from an unprivileged user namespace."
+          fi
+          rmdir "$mount_dir" 2>/dev/null || true
