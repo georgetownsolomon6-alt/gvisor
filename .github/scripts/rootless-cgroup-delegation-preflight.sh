@@ -19,7 +19,10 @@ set -euo pipefail
 # rooted at that delegation. The caller must place this process in the
 # delegated cgroup before executing it.
 mount --make-rprivate /
-umount /sys/fs/cgroup
+mkdir -p /sys/fs/cgroup
+if mountpoint -q /sys/fs/cgroup; then
+  umount /sys/fs/cgroup
+fi
 mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup
 
 echo "=== Delegated cgroup namespace ==="
