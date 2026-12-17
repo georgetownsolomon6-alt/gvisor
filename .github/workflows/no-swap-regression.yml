@@ -18,7 +18,7 @@ permissions:
 jobs:
   no-swap-regression:
     name: NoSwap and cross-process aggregation (amd64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,6 +31,22 @@ jobs:
     - name: Require writable cgroup v2 memory and swap controls
       run: |
         sudo bash -euo pipefail <<'EOF'
+        echo "Kernel: $(uname -r)"
+        echo "Kernel command line: $(cat /proc/cmdline)"
+        echo "Process cgroup: $(cat /proc/self/cgroup)"
+        echo "Cgroup mount: $(findmnt -no TARGET,OPTIONS /sys/fs/cgroup)"
+        echo "Root controllers: $(cat /sys/fs/cgroup/cgroup.controllers)"
+        echo "Root subtree controllers: $(cat /sys/fs/cgroup/cgroup.subtree_control)"
+        runner_cgroup="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)"
+        runner_cgroup_path="/sys/fs/cgroup${runner_cgroup}"
+        echo "Runner cgroup path: ${runner_cgroup_path}"
+        if [[ -e "${runner_cgroup_path}/memory.swap.max" ]]; then
+          echo "Runner cgroup memory.swap.max: $(cat "${runner_cgroup_path}/memory.swap.max")"
+        else
+          echo "Runner cgroup memory.swap.max: unavailable"
+        fi
+        echo "Visible memory.swap.max files:"
+        find /sys/fs/cgroup -maxdepth 6 -name memory.swap.max -print 2>/dev/null | head -20 || true
         if [[ "$(stat -fc %T /sys/fs/cgroup)" != "cgroup2fs" ]]; then
           echo "::error::The runner is not using cgroup v2."
           exit 1
