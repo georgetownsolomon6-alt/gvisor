@@ -149,8 +149,16 @@ func (c *cgroupV2) Install(res *specs.LinuxResources) error {
 		// Kubernetes can pre-create the pod cgroup and pass the swap limit
 		// through the OCI spec. Preserve the existing resource ownership
 		// contract for pre-created cgroups, but still honor memory.swap.max.
-		if err := setMemorySwap(res, c.MakePath("")); err != nil {
+		// Use the shared parser so Unified takes precedence over structured
+		// Memory.Swap just as it does in cgroupV2.Update.
+		swap, set, err := MemorySwapMax(res)
+		if err != nil {
 			return err
+		}
+		if set {
+			if err := c.SetMemorySwapMax(swap); err != nil {
+				return err
+			}
 		}
 	}
 
