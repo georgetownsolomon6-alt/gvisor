@@ -914,3 +914,47 @@ func TestSetMemorySwapMax(t *testing.T) {
 		t.Error("cgroup v1 SetMemorySwapMax succeeded, want error")
 	}
 }
+
+func TestSystemdMemorySwapUnifiedOverride(t *testing.T) {
+	cg := &cgroupSystemd{
+		cgroupV2: cgroupV2{
+			Controllers: []string{"cpu", "cpuset", "io", "memory", "pids", "hugetlb"},
+		},
+	}
+	limit, swap := int64(1024), int64(1536)
+	res := &specs.LinuxResources{
+		Memory:  &specs.LinuxMemory{Limit: &limit, Swap: &swap},
+		Unified: map[string]string{memorySwapMaxCgroup: "4096"},
+	}
+	props, err := cg.resourceProps(res)
+	if err != nil {
+		t.Fatalf("resourceProps(): %v", err)
+	}
+	var swapProps []uint64
+	for _, prop := range props {
+		if prop.Name == "MemorySwapMax" {
+			value, ok := prop.Value.(uint64)
+			if !ok {
+				t.Fatalf("MemorySwapMax property has type %T, want uint64", prop.Value)
+			}
+			swapProps = append(swapProps, value)
+		}
+	}
+	if len(swapProps) != 1 {
+		t.Fatalf("got %d MemorySwapMax properties, want exactly one", len(swapProps))
+	}
+	if swapProps[0] != 4096 {
+		t.Errorf("MemorySwapMax = %d, want unified override 4096", swapProps[0])
+	}
+
+	res.Unified[memorySwapMaxCgroup] = maxLimitStr
+	props, err = cg.resourceProps(res)
+	if err != nil {
+		t.Fatalf("resourceProps(max): %v", err)
+	}
+	for _, prop := range props {
+		if prop.Name == "MemorySwapMax" && prop.Value != ^uint64(0) {
+			t.Errorf("unlimited MemorySwapMax = %v, want UINT64_MAX", prop.Value)
+		}
+	}
+}
