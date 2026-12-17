@@ -256,18 +256,18 @@ func TestStopRootSandboxBeforeDestroy(t *testing.T) {
 		wantDestroyed bool
 	}{
 		{
-			name: "running sandbox preserves state and pending marker",
-			isRunning: func() (bool, error) { return true, nil },
+			name:         "running sandbox preserves state and pending marker",
+			isRunning:    func() (bool, error) { return true, nil },
 			wantPreserve: true,
 		},
 		{
-			name: "unknown sandbox state preserves state and pending marker",
-			isRunning: func() (bool, error) { return false, statusErr },
+			name:         "unknown sandbox state preserves state and pending marker",
+			isRunning:    func() (bool, error) { return false, statusErr },
 			wantPreserve: true,
 		},
 		{
-			name: "confirmed termination allows state cleanup",
-			isRunning: func() (bool, error) { return false, nil },
+			name:          "confirmed termination allows state cleanup",
+			isRunning:     func() (bool, error) { return false, nil },
 			wantDestroyed: true,
 		},
 	} {
