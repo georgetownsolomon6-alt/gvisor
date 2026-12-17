@@ -86,6 +86,45 @@ jobs:
       run: |
         make test TARGETS='//runsc/cgroup:cgroup_test //runsc/container:sandbox_cgroup_lock_test'
 
+    # The cgroupfs NoSwap tests below do not exercise the systemd D-Bus
+    # implementation. Require a live systemd manager and a swap-accounted
+    # child scope, then run a dedicated test that updates MemorySwapMax over
+    # D-Bus and reads back the kernel memory.swap.max control.
+    - name: Verify live systemd cgroup prerequisites
+      run: |
+        sudo bash -euo pipefail <<'EOF'
+        if [[ ! -d /run/systemd/system ]]; then
+          echo "::error::systemd is not running on the CI host." >&2
+          exit 1
+        fi
+        version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
+        if [[ ! "${version}" =~ ^[0-9]+$ ]] || (( version < 244 )); then
+          echo "::error::systemd >= 244 is required; found ${version}." >&2
+          exit 1
+        fi
+        busctl --system status org.freedesktop.systemd1 >/dev/null
+        slice=/sys/fs/cgroup/system.slice
+        if [[ ! -e "${slice}/cgroup.subtree_control" ]] ||
+           ! grep -qw memory "${slice}/cgroup.subtree_control"; then
+          echo "::error::system.slice does not expose the memory controller to child units." >&2
+          exit 1
+        fi
+        probe="${slice}/.gvisor-noswap-systemd-probe-$"
+        mkdir "${probe}"
+        if [[ ! -e "${probe}/memory.swap.max" ]]; then
+          rmdir "${probe}"
+          echo "::error::systemd child scopes do not expose memory.swap.max." >&2
+          exit 1
+        fi
+        rmdir "${probe}"
+        EOF
+
+    - name: Run live systemd MemorySwapMax integration
+      env:
+        GVISOR_TEST_SYSTEMD_CGROUP: "1"
+      run: |
+        make sudo TARGETS='//runsc/cgroup:cgroup_test' ARGS='-test.run=^TestSystemdMemorySwapMaxIntegration$ -test.v'
+
     # This executes the real root-level cgroup v2 tests against runsc. The
     # regex selects all NoSwap tests, including concurrent goroutine updates,
     # independent runsc processes, NoRoot pods, and failed-update/delete
