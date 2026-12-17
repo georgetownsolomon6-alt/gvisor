@@ -31,16 +31,8 @@ cat "${cgroup_root}/cgroup.controllers"
 mkdir "${cgroup_root}/runner"
 echo "$$" > "${cgroup_root}/runner/cgroup.procs"
 
-# cpuset delegation requires the parent masks to be initialized before
-# enabling the controller. Copy the effective CPU and memory-node masks.
-if [[ -e "${cgroup_root}/cpuset.cpus" ]]; then
-  cpus="$(cat "${cgroup_root}/cpuset.cpus.effective")"
-  mems="$(cat "${cgroup_root}/cpuset.mems.effective")"
-  echo "Delegated cpuset CPUs: ${cpus}; memory nodes: ${mems}"
-  [[ -z "${cpus}" ]] || printf '%s\n' "${cpus}" > "${cgroup_root}/cpuset.cpus"
-  [[ -z "${mems}" ]] || printf '%s\n' "${mems}" > "${cgroup_root}/cpuset.mems"
-fi
-
+# Leave cpuset.cpus and cpuset.mems empty so child groups inherit the
+# effective masks. The runtime has no explicit cpuset request in this test.
 controllers="$(cat "${cgroup_root}/cgroup.controllers")"
 for controller in ${controllers}; do
   echo "Enabling delegated controller: ${controller}"
