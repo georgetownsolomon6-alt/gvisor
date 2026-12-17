@@ -123,7 +123,19 @@ jobs:
       env:
         GVISOR_TEST_SYSTEMD_CGROUP: "1"
       run: |
-        make sudo TARGETS='//runsc/cgroup:cgroup_test' ARGS='-test.run=^TestSystemdMemorySwapMaxIntegration$ -test.v'
+        make sudo TARGETS='//runsc/cgroup:cgroup_test' ARGS='-test.run=^TestSystemdMemorySwapMaxIntegration
+
+    # This executes the real root-level cgroup v2 tests against runsc. The
+    # regex selects all NoSwap tests, including concurrent goroutine updates,
+    # independent runsc processes, NoRoot pods, and failed-update/delete
+    # reconciliation. root-tests installs the candidate runtime and runs the
+    # test binary with the privileges required to create cgroups.
+    - name: Run live NoSwap aggregation regressions
+      env:
+        GVISOR_TEST_CGROUP_PARENT: ${{ steps.cgroup.outputs.parent }}
+      run: |
+        make root-tests ARGS='-test.run="Test.*PodMemorySwap"'
+
 
     # This executes the real root-level cgroup v2 tests against runsc. The
     # regex selects all NoSwap tests, including concurrent goroutine updates,
