@@ -1084,18 +1084,6 @@ func startSwapPod(t *testing.T, podSpecs []*specs.Spec, ids []string, noRootCont
 	return p
 }
 
-type failingSwapMaxCgroup struct {
-	cgroup.Cgroup
-	err error
-}
-
-func (c *failingSwapMaxCgroup) SetMemorySwapMax(swap int64) error {
-	if c.err != nil {
-		return c.err
-	}
-	return c.Cgroup.SetMemorySwapMax(swap)
-}
-
 func (p *swapPod) checkSwap(when, want string) {
 	p.t.Helper()
 	data, err := os.ReadFile(p.swapFile)
@@ -1213,12 +1201,14 @@ func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
 	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
 
 	app := p.containers[1]
-	realCgroup := app.Sandbox.CgroupJSON.Cgroup
-	failingCgroup := &failingSwapMaxCgroup{
-		Cgroup: realCgroup,
-		err:    errors.New("injected memory.swap.max write failure"),
-	}
-	app.Sandbox.CgroupJSON.Cgroup = failingCgroup
+	injectedErr := errors.New("injected memory.swap.max write failure")
+	failSwapWrite := true
+	app.Sandbox.CgroupJSON.SetMemorySwapMaxForTest(func(swap int64) error {
+		if failSwapWrite {
+			return injectedErr
+		}
+		return app.Sandbox.CgroupJSON.Cgroup.SetMemorySwapMax(swap)
+	})
 	newResources := swapRes(fmt.Sprint(4 * mib))
 	updateErr := app.Update(p.conf, newResources)
 	if updateErr == nil {
@@ -1258,7 +1248,7 @@ func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
 
 	// A subsequent update retries reconciliation against the authoritative
 	// saved state and removes the marker only after the write succeeds.
-	failingCgroup.err = nil
+	failSwapWrite = false
 	if err := app.Update(p.conf, newResources); err != nil {
 		t.Fatalf("retrying Update() after restoring cgroup writes: %v", err)
 	}
@@ -1332,7 +1322,18 @@ func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
 	values := []string{fmt.Sprint(3 * mib), fmt.Sprint(5 * mib)}
 	for i, value := range values {
 		c := &child{}
-		c.cmd = exec.Command(os.Args[0], "-test.run=^TestPodMemorySwapConcurrentProcesses$")
+		// Preserve the runsc test configuration flags (notably --runtime) used
+		// by the parent test process, but replace Go's test flags so this helper
+		// process runs only the helper branch of this test.
+		childArgs := make([]string, 0, len(os.Args))
+		for _, arg := range os.Args[1:] {
+			if strings.HasPrefix(arg, "-test.") {
+				continue
+			}
+			childArgs = append(childArgs, arg)
+		}
+		childArgs = append(childArgs, "-test.run=^TestPodMemorySwapConcurrentProcesses$")
+		c.cmd = exec.Command(os.Args[0], childArgs...)
 		c.cmd.Stdout = &c.stdout
 		c.cmd.Stderr = &c.stderr
 		readyPath := filepath.Join(readyDir, fmt.Sprintf("ready-%d", i))
@@ -1399,11 +1400,9 @@ func TestPodMemorySwapReconcilesFailedDestroy(t *testing.T) {
 	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
 
 	app := p.containers[1]
-	realCgroup := app.Sandbox.CgroupJSON.Cgroup
-	app.Sandbox.CgroupJSON.Cgroup = &failingSwapMaxCgroup{
-		Cgroup: realCgroup,
-		err:    errors.New("injected memory.swap.max write failure"),
-	}
+	app.Sandbox.CgroupJSON.SetMemorySwapMaxForTest(func(int64) error {
+		return errors.New("injected memory.swap.max write failure")
+	})
 	if err := app.Destroy(); err == nil {
 		t.Fatal("Destroy() succeeded despite failed sandbox swap reconciliation")
 	}
