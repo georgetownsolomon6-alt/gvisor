@@ -16,7 +16,6 @@ package cgroup
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
