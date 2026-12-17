@@ -17,9 +17,12 @@ package container
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -170,5 +173,71 @@ func TestSandboxCgroupResourcePendingMarker(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("pending marker still exists, stat error = %v", err)
+	}
+}
+
+func TestPreserveRootSandboxStateAfterStopError(t *testing.T) {
+	stopErr := errors.New("sandbox stop failed")
+	statusErr := errors.New("sandbox liveness could not be checked")
+
+	for _, tc := range []struct {
+		name        string
+		isRunning   func() (bool, error)
+		wantErr     bool
+		wantMessage string
+	}{
+		{
+			name: "running sandbox preserves root state",
+			isRunning: func() (bool, error) {
+				return true, nil
+			},
+			wantErr:     true,
+			wantMessage: "sandbox remains running",
+		},
+		{
+			name: "unknown sandbox state preserves root state",
+			isRunning: func() (bool, error) {
+				return false, statusErr
+			},
+			wantErr:     true,
+			wantMessage: "cannot verify sandbox termination",
+		},
+		{
+			name: "stopped sandbox allows cleanup",
+			isRunning: func() (bool, error) {
+				return false, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := preserveRootSandboxStateAfterStopError(tc.isRunning, stopErr)
+			if (got != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error=%t", got, tc.wantErr)
+			}
+			if got != nil {
+				if !errors.Is(got, stopErr) {
+					t.Errorf("error %v does not wrap stop error", got)
+				}
+				if !strings.Contains(got.Error(), tc.wantMessage) {
+					t.Errorf("error = %q, want message containing %q", got, tc.wantMessage)
+				}
+			}
+		})
+	}
+}
+
+func TestSandboxCgroupMissingSwapControl(t *testing.T) {
+	existingCgroup := t.TempDir()
+	if unsupported, err := sandboxCgroupMissingSwapControl(existingCgroup, os.ErrNotExist); err != nil || !unsupported {
+		t.Fatalf("existing cgroup with missing control: unsupported=%t err=%v, want true, nil", unsupported, err)
+	}
+
+	missingCgroup := filepath.Join(t.TempDir(), "removed-sandbox-cgroup")
+	if unsupported, err := sandboxCgroupMissingSwapControl(missingCgroup, os.ErrNotExist); err == nil || unsupported {
+		t.Fatalf("missing cgroup directory: unsupported=%t err=%v, want false and error", unsupported, err)
+	}
+
+	if unsupported, err := sandboxCgroupMissingSwapControl(existingCgroup, errors.New("permission denied")); err != nil || unsupported {
+		t.Fatalf("non-ENOENT write error: unsupported=%t err=%v, want false, nil", unsupported, err)
 	}
 }
