@@ -1005,7 +1005,15 @@ func startSwapPod(t *testing.T, podSpecs []*specs.Spec, ids []string, noRootCont
 		t.Skip("pod swap limits are only applied on cgroup v2")
 	}
 
-	podCgroup := "/" + testutil.RandomID("runsc-pod")
+	// Most hosts expose writable cgroup v2 controllers below a delegated
+	// systemd slice rather than at the cgroup mount root. CI can select such a
+	// parent with GVISOR_TEST_CGROUP_PARENT; the value is a path relative to
+	// /sys/fs/cgroup and is also passed to runsc in the OCI cgroups path.
+	podCgroupParent := os.Getenv("GVISOR_TEST_CGROUP_PARENT")
+	podCgroup := filepath.Join(podCgroupParent, testutil.RandomID("runsc-pod"))
+	if !filepath.IsAbs(podCgroup) {
+		podCgroup = "/" + podCgroup
+	}
 	podCgroupPath := cgroupPath(podCgroup)
 	if err := os.Mkdir(podCgroupPath, 0o755); err != nil {
 		t.Fatalf("creating pod cgroup: %v", err)
