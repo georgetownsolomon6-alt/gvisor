@@ -811,3 +811,190 @@ func TestNewSelf(t *testing.T) {
 		}
 	})
 }
+
+func TestMemorySwapMax(t *testing.T) {
+	ptr := func(v int64) *int64 { return &v }
+	for _, tc := range []struct {
+		name    string
+		res     *specs.LinuxResources
+		want    int64
+		wantOK  bool
+		wantErr bool
+	}{
+		{name: "nil"},
+		{name: "no-memory", res: &specs.LinuxResources{}},
+		{name: "limit-only", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024)}}},
+		{name: "swap-zero-is-unset", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(0)}}},
+		{
+			name: "swap-equal-to-limit",
+			res:  &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1024)}},
+			want: 0, wantOK: true,
+		},
+		{
+			name: "swap-above-limit",
+			res:  &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1280)}},
+			want: 256, wantOK: true,
+		},
+		{
+			name: "swap-unlimited",
+			res:  &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(-1)}},
+			want: -1, wantOK: true,
+		},
+		{name: "swap-without-limit", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Swap: ptr(1024)}}, wantErr: true},
+		{
+			name:    "swap-unlimited-without-limit",
+			res:     &specs.LinuxResources{Memory: &specs.LinuxMemory{Swap: ptr(-1)}},
+			wantErr: true,
+		},
+		{
+			name: "unified-zero",
+			res:  &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "0"}},
+			want: 0, wantOK: true,
+		},
+		{
+			name: "unified-max",
+			res:  &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "max"}},
+			want: -1, wantOK: true,
+		},
+		{name: "unified-over-structured", res: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: ptr(1024), Swap: ptr(1024)}, Unified: map[string]string{"memory.swap.max": "4096"}}, want: 4096, wantOK: true},
+		{
+			name:    "unified-invalid",
+			res:     &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "lots"}},
+			wantErr: true,
+		},
+		{
+			name:    "unified-negative",
+			res:     &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": "-1"}},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok, err := MemorySwapMax(tc.res)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error=%t", err, tc.wantErr)
+			}
+			if got != tc.want || ok != tc.wantOK {
+				t.Errorf("MemorySwapMax() = (%d, %t), want (%d, %t)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestSetMemorySwapMax(t *testing.T) {
+	dir := t.TempDir()
+	cg := &cgroupV2{Mountpoint: dir, Path: "sandbox"}
+	cgPath := cg.MakePath("")
+	if err := os.MkdirAll(cgPath, 0o755); err != nil {
+		t.Fatalf("MkdirAll(): %v", err)
+	}
+	swapFile := filepath.Join(cgPath, memorySwapMaxCgroup)
+	if err := os.WriteFile(swapFile, []byte("max"), 0o644); err != nil {
+		t.Fatalf("WriteFile(): %v", err)
+	}
+	for _, tc := range []struct {
+		swap int64
+		want string
+	}{
+		{swap: 0, want: "0"},
+		{swap: 4096, want: "4096"},
+		{swap: -1, want: "max"},
+	} {
+		if err := cg.SetMemorySwapMax(tc.swap); err != nil {
+			t.Fatalf("SetMemorySwapMax(%d): %v", tc.swap, err)
+		}
+		got, err := os.ReadFile(swapFile)
+		if err != nil {
+			t.Fatalf("ReadFile(): %v", err)
+		}
+		if strings.TrimSpace(string(got)) != tc.want {
+			t.Errorf("memory.swap.max = %q, want %q", got, tc.want)
+		}
+	}
+	if err := (&cgroupV1{}).SetMemorySwapMax(0); err == nil {
+		t.Error("cgroup v1 SetMemorySwapMax succeeded, want error")
+	}
+}
+
+func TestSystemdMemorySwapUnifiedOverride(t *testing.T) {
+	cg := &cgroupSystemd{
+		cgroupV2: cgroupV2{
+			Controllers: []string{"cpu", "cpuset", "io", "memory", "pids", "hugetlb"},
+		},
+	}
+	limit, swap := int64(1024), int64(1536)
+	res := &specs.LinuxResources{
+		Memory:  &specs.LinuxMemory{Limit: &limit, Swap: &swap},
+		Unified: map[string]string{memorySwapMaxCgroup: "4096"},
+	}
+	props, err := cg.resourceProps(res)
+	if err != nil {
+		t.Fatalf("resourceProps(): %v", err)
+	}
+	var swapProps []uint64
+	for _, prop := range props {
+		if prop.Name == "MemorySwapMax" {
+			value, ok := prop.Value.Value().(uint64)
+			if !ok {
+				t.Fatalf("MemorySwapMax property has type %T, want uint64", prop.Value)
+			}
+			swapProps = append(swapProps, value)
+		}
+	}
+	if len(swapProps) != 1 {
+		t.Fatalf("got %d MemorySwapMax properties, want exactly one", len(swapProps))
+	}
+	if swapProps[0] != 4096 {
+		t.Errorf("MemorySwapMax = %d, want unified override 4096", swapProps[0])
+	}
+
+	res.Unified[memorySwapMaxCgroup] = maxLimitStr
+	props, err = cg.resourceProps(res)
+	if err != nil {
+		t.Fatalf("resourceProps(max): %v", err)
+	}
+	maxSwapProps := 0
+	for _, prop := range props {
+		if prop.Name != "MemorySwapMax" {
+			continue
+		}
+		maxSwapProps++
+		value, ok := prop.Value.Value().(uint64)
+		if !ok {
+			t.Fatalf("unlimited MemorySwapMax property has type %T, want uint64", prop.Value.Value())
+		}
+		if value != ^uint64(0) {
+			t.Errorf("unlimited MemorySwapMax = %d, want UINT64_MAX", value)
+		}
+	}
+	if maxSwapProps != 1 {
+		t.Errorf("got %d unlimited MemorySwapMax properties, want exactly one", maxSwapProps)
+	}
+}
+
+func TestInstallPrecreatedCgroupHonorsUnifiedMemorySwapMax(t *testing.T) {
+	dir := t.TempDir()
+	cgPath := filepath.Join(dir, "precreated")
+	if err := os.MkdirAll(cgPath, 0755); err != nil {
+		t.Fatalf("MkdirAll(): %v", err)
+	}
+	swapFile := filepath.Join(cgPath, memorySwapMaxCgroup)
+	if err := os.WriteFile(swapFile, []byte("max"), 0644); err != nil {
+		t.Fatalf("WriteFile(): %v", err)
+	}
+	limit, swap := int64(1024), int64(2048)
+	cg := &cgroupV2{Mountpoint: dir, Path: "precreated"}
+	res := &specs.LinuxResources{
+		Memory:  &specs.LinuxMemory{Limit: &limit, Swap: &swap},
+		Unified: map[string]string{memorySwapMaxCgroup: "4096"},
+	}
+	if err := cg.Install(res); err != nil {
+		t.Fatalf("Install(): %v", err)
+	}
+	got, err := os.ReadFile(swapFile)
+	if err != nil {
+		t.Fatalf("ReadFile(): %v", err)
+	}
+	if strings.TrimSpace(string(got)) != "4096" {
+		t.Errorf("memory.swap.max = %q, want unified override 4096", got)
+	}
+}

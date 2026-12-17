@@ -16,7 +16,9 @@ package root
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +41,8 @@ import (
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/config"
+	runsccontainer "gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/sandbox"
 )
 
@@ -975,5 +979,499 @@ func checkGoferMaxProcsEnv(t *testing.T, pid int, wantProcs string) {
 	}
 	if len(godebugVals) != 1 || !strings.HasSuffix(godebugVals[0], "containermaxprocs=0,updatemaxprocs=0") {
 		t.Errorf("gofer %d GODEBUG = %v, want single entry ending with containermaxprocs=0,updatemaxprocs=0", pid, godebugVals)
+	}
+}
+
+const mib = 1 << 20
+
+func swapRes(v string) *specs.LinuxResources {
+	return &specs.LinuxResources{Unified: map[string]string{"memory.swap.max": v}}
+}
+
+// newFailingSwapCgroup creates a filesystem-backed cgroup v2 object whose
+// memory.swap.max control is deliberately a directory. The real cgroup v2
+// writer therefore returns EISDIR, while CgroupJSON remains serializable.
+func newFailingSwapCgroup(t *testing.T) (cgroup.CgroupJSON, string) {
+	t.Helper()
+	root := t.TempDir()
+	groupPath := filepath.Join(root, "sandbox")
+	if err := os.Mkdir(groupPath, 0755); err != nil {
+		t.Fatalf("creating fake cgroup directory: %v", err)
+	}
+	swapPath := filepath.Join(groupPath, "memory.swap.max")
+	if err := os.Mkdir(swapPath, 0755); err != nil {
+		t.Fatalf("creating failing memory.swap.max control: %v", err)
+	}
+	data := []byte(fmt.Sprintf(
+		`{"cgroupv2":{"mountpoint":%q,"path":"sandbox"}}`,
+		root,
+	))
+	var cg cgroup.CgroupJSON
+	if err := json.Unmarshal(data, &cg); err != nil {
+		t.Fatalf("creating fake cgroup JSON: %v", err)
+	}
+	return cg, swapPath
+}
+
+func makeSwapCgroupWritable(t *testing.T, swapPath string) {
+	t.Helper()
+	if err := os.Remove(swapPath); err != nil {
+		t.Fatalf("removing failing swap control: %v", err)
+	}
+	if err := os.WriteFile(swapPath, []byte("max"), 0644); err != nil {
+		t.Fatalf("creating writable swap control: %v", err)
+	}
+}
+
+// swapPod represents a CRI pod whose application containers all run in the
+// sandbox cgroup.
+type swapPod struct {
+	t          *testing.T
+	conf       *config.Config
+	containers []*runsccontainer.Container
+	swapFile   string
+}
+
+// startSwapPod creates the pod cgroup as kubelet does, then starts the
+// sandbox and application containers against it. The pod uses a cgroup v2
+// parent so that memory.swap.max can be read from the shared sandbox cgroup.
+func startSwapPod(t *testing.T, podSpecs []*specs.Spec, ids []string, noRootContainer bool) *swapPod {
+	t.Helper()
+	if !cgroup.IsOnlyV2() {
+		t.Skip("pod swap limits are only applied on cgroup v2")
+	}
+
+	// Most hosts expose writable cgroup v2 controllers below a delegated
+	// systemd slice rather than at the cgroup mount root. CI can select such a
+	// parent with GVISOR_TEST_CGROUP_PARENT; the value is a path relative to
+	// /sys/fs/cgroup and is also passed to runsc in the OCI cgroups path.
+	podCgroupParent := os.Getenv("GVISOR_TEST_CGROUP_PARENT")
+	podCgroup := filepath.Join(podCgroupParent, testutil.RandomID("runsc-pod"))
+	if !filepath.IsAbs(podCgroup) {
+		podCgroup = "/" + podCgroup
+	}
+	podCgroupPath := cgroupPath(podCgroup)
+	if err := os.Mkdir(podCgroupPath, 0o755); err != nil {
+		t.Fatalf("creating pod cgroup: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(podCgroupPath); err != nil {
+			t.Errorf("removing pod cgroup: %v", err)
+		}
+	})
+
+	if !noRootContainer {
+		podSpecs[0].Annotations["dev.gvisor.spec.cgroup-parent"] = podCgroup
+	}
+	for i, spec := range podSpecs {
+		if spec.Linux == nil {
+			spec.Linux = &specs.Linux{}
+		}
+		spec.Linux.CgroupsPath = filepath.Join(podCgroup, ids[i])
+	}
+
+	rootDir, clean, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("creating runtime root: %v", err)
+	}
+	t.Cleanup(clean)
+	p := &swapPod{t: t, conf: testutil.TestConfig(t)}
+	p.conf.RootDir = rootDir
+
+	for i, spec := range podSpecs {
+		bundleDir, clean, err := testutil.SetupBundleDir(spec)
+		if err != nil {
+			t.Fatalf("setting up bundle %d: %v", i, err)
+		}
+		t.Cleanup(clean)
+
+		c, err := runsccontainer.New(p.conf, runsccontainer.Args{
+			ID:              ids[i],
+			Spec:            spec,
+			BundleDir:       bundleDir,
+			NoRootContainer: i == 0 && noRootContainer,
+		})
+		if err != nil {
+			t.Fatalf("creating container %d: %v", i, err)
+		}
+		p.containers = append(p.containers, c)
+		t.Cleanup(func() {
+			if err := c.Destroy(); err != nil {
+				t.Errorf("destroying container %q: %v", c.ID, err)
+			}
+		})
+		if err := c.Start(p.conf); err != nil {
+			t.Fatalf("starting container %q: %v", c.ID, err)
+		}
+
+		if i == 0 {
+			sandboxCgroup := c.Sandbox.CgroupJSON.Cgroup.MakePath("")
+			wantSuffix := filepath.Join(podCgroup, ids[0])
+			if !strings.HasSuffix(sandboxCgroup, wantSuffix) {
+				t.Fatalf("sandbox cgroup = %q, want suffix %q", sandboxCgroup, wantSuffix)
+			}
+			p.swapFile = filepath.Join(sandboxCgroup, "memory.swap.max")
+			if _, err := os.Stat(p.swapFile); errors.Is(err, os.ErrNotExist) {
+				t.Skipf("%q does not exist: host has no swap accounting", p.swapFile)
+			}
+		}
+	}
+	return p
+}
+
+func (p *swapPod) checkSwap(when, want string) {
+	p.t.Helper()
+	data, err := os.ReadFile(p.swapFile)
+	if err != nil {
+		p.t.Fatalf("reading %q: %v", p.swapFile, err)
+	}
+	if got := strings.TrimSpace(string(data)); got != want {
+		p.t.Errorf("memory.swap.max %s = %q, want %q", when, got, want)
+	}
+}
+
+func (p *swapPod) update(i int, res *specs.LinuxResources) {
+	p.t.Helper()
+	if err := p.containers[i].Update(p.conf, res); err != nil {
+		p.t.Fatalf("updating container %d: %v", i, err)
+	}
+}
+
+func (p *swapPod) destroy(i int) {
+	p.t.Helper()
+	if err := p.containers[i].Destroy(); err != nil {
+		p.t.Fatalf("destroying container %d: %v", i, err)
+	}
+}
+
+// TestPodMemorySwap verifies NoSwap and LimitedSwap aggregation, resource
+// updates, invalid updates, deletion, and the sandbox-spec upper bound.
+func TestPodMemorySwap(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	p.checkSwap("after all containers start", fmt.Sprint(2*mib))
+	p.update(1, swapRes(fmt.Sprint(1*mib)))
+	p.checkSwap("after updating the NoSwap container", fmt.Sprint(3*mib))
+
+	limit, swap := int64(256*mib), int64(128*mib)
+	bad := &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: &limit, Swap: &swap}}
+	if err := p.containers[1].Update(p.conf, bad); err == nil {
+		t.Error("Update() with memory+swap below memory succeeded, want error")
+	}
+	p.checkSwap("after a failed update", fmt.Sprint(3*mib))
+
+	p.update(2, swapRes(fmt.Sprint(2*mib)))
+	p.checkSwap("after updating the other container", fmt.Sprint(3*mib))
+	p.destroy(2)
+	p.checkSwap("after destroying a container", fmt.Sprint(1*mib))
+
+	p.update(0, swapRes(fmt.Sprint(10*mib)))
+	p.checkSwap("after raising sandbox ceiling above the sum", fmt.Sprint(1*mib))
+	p.update(1, &specs.LinuxResources{})
+	p.checkSwap("after removing an application swap limit", fmt.Sprint(10*mib))
+}
+
+// TestNoRootPodMemorySwap verifies that a sandbox without a CRI root container
+// still clamps the aggregate application swap budget to the sandbox spec.
+func TestNoRootPodMemorySwap(t *testing.T) {
+	podSpecs, ids := createSpecs(nil, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[0] = &specs.Spec{
+		Version: specs.Version,
+		Linux:   &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))},
+	}
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(1 * mib))}
+	p := startSwapPod(t, podSpecs, ids, true /* noRootContainer */)
+
+	p.checkSwap("after all containers start", fmt.Sprint(1*mib))
+	p.update(1, swapRes(fmt.Sprint(4*mib)))
+	p.checkSwap("after aggregate exceeds sandbox ceiling", fmt.Sprint(2*mib))
+	p.update(1, &specs.LinuxResources{})
+	p.checkSwap("after removing one application swap limit", fmt.Sprint(2*mib))
+	p.destroy(1)
+	p.checkSwap("after destroying a container", fmt.Sprint(1*mib))
+	p.update(0, swapRes(fmt.Sprint(8*mib)))
+	p.checkSwap("after raising sandbox ceiling", fmt.Sprint(1*mib))
+}
+
+func TestPodMemorySwapConcurrentUpdates(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes("0")}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	for round := int64(1); round <= 10; round++ {
+		limits := []int64{round * mib, (round + 1) * mib}
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		for i := range 2 {
+			go func(i int) {
+				<-start
+				errs <- p.containers[i+1].Update(p.conf, swapRes(fmt.Sprint(limits[i])))
+			}(i)
+		}
+		close(start)
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: concurrent Update failed: %v", round, err)
+			}
+		}
+		p.checkSwap(
+			fmt.Sprintf("after concurrent update round %d", round),
+			fmt.Sprint((limits[0] + limits[1])),
+		)
+	}
+}
+
+// TestPodMemorySwapReconcilesFailedUpdate verifies that a failed cgroup write
+// does not erase evidence that persisted metadata needs reconciliation, and
+// that a later update repairs the aggregate.
+func TestPodMemorySwapReconcilesFailedUpdate(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	app := p.containers[1]
+	originalCgroup := app.Sandbox.CgroupJSON
+	failingCgroup, fakeSwapPath := newFailingSwapCgroup(t)
+	app.Sandbox.CgroupJSON = failingCgroup
+	newResources := swapRes(fmt.Sprint(4 * mib))
+	updateErr := app.Update(p.conf, newResources)
+	if updateErr == nil {
+		t.Fatal("Update() succeeded despite injected cgroup write failure")
+	}
+	if !strings.Contains(updateErr.Error(), "is a directory") {
+		t.Fatalf("Update() failed for an unexpected reason: %v", updateErr)
+	}
+
+	// State is committed first, but the durable marker records that cgroup
+	// enforcement still needs to catch up.
+	saved, err := runsccontainer.Load(
+		app.Saver.RootDir,
+		runsccontainer.FullID{SandboxID: p.containers[0].ID, ContainerID: app.ID},
+		runsccontainer.LoadOpts{Exact: true, ReadOnly: true},
+	)
+	if err != nil {
+		t.Fatalf("loading committed container state: %v", err)
+	}
+	if got := saved.Spec.Linux.Resources.Unified["memory.swap.max"]; got != fmt.Sprint(4*mib) {
+		var savedResource any
+		if saved.Spec.Linux != nil {
+			savedResource = saved.Spec.Linux.Resources
+		}
+		t.Fatalf("persisted memory.swap.max = %q, want %d; Update() error=%v; loaded sandbox=%q container=%q resources=%#v; in-memory resources=%#v",
+			got, 4*mib, updateErr, saved.Sandbox.ID, saved.ID, savedResource, app.Spec.Linux.Resources)
+	}
+
+	marker := filepath.Join(
+		app.Saver.RootDir,
+		".sandbox-cgroup-locks",
+		hex.EncodeToString([]byte(p.containers[0].ID))+".pending",
+	)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("pending reconciliation marker missing after failed write: %v", err)
+	}
+
+	// A subsequent update retries reconciliation against the authoritative
+	// saved state and removes the marker only after the write succeeds.
+	makeSwapCgroupWritable(t, fakeSwapPath)
+	if err := app.Update(p.conf, newResources); err != nil {
+		t.Fatalf("retrying Update() after restoring cgroup writes: %v", err)
+	}
+	if data, err := os.ReadFile(fakeSwapPath); err != nil {
+		t.Fatalf("reading recovered fake swap control: %v", err)
+	} else if got := strings.TrimSpace(string(data)); got != fmt.Sprint(6*mib) {
+		t.Fatalf("recovered fake memory.swap.max = %q, want %d", got, 6*mib)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("pending reconciliation marker still exists, stat error = %v", err)
+	}
+
+	// Restore the real sandbox cgroup in both memory and persisted state.
+	app.Sandbox.CgroupJSON = originalCgroup
+	if err := app.Update(p.conf, newResources); err != nil {
+		t.Fatalf("restoring real sandbox cgroup state: %v", err)
+	}
+	p.checkSwap("after restoring real sandbox cgroup", fmt.Sprint(6*mib))
+}
+
+func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
+	const (
+		helperEnv    = "GVISOR_SWAP_UPDATE_HELPER"
+		rootEnv      = "GVISOR_SWAP_UPDATE_ROOT"
+		sandboxEnv   = "GVISOR_SWAP_UPDATE_SANDBOX"
+		containerEnv = "GVISOR_SWAP_UPDATE_CONTAINER"
+		valueEnv     = "GVISOR_SWAP_UPDATE_VALUE"
+		readyEnv     = "GVISOR_SWAP_UPDATE_READY"
+		releaseEnv   = "GVISOR_SWAP_UPDATE_RELEASE"
+	)
+	if os.Getenv(helperEnv) == "1" {
+		rootDir := os.Getenv(rootEnv)
+		readyPath := os.Getenv(readyEnv)
+		releasePath := os.Getenv(releaseEnv)
+		conf := testutil.TestConfig(t)
+		conf.RootDir = rootDir
+		c, err := runsccontainer.Load(
+			rootDir,
+			runsccontainer.FullID{
+				SandboxID:   os.Getenv(sandboxEnv),
+				ContainerID: os.Getenv(containerEnv),
+			},
+			runsccontainer.LoadOpts{Exact: true, SkipCheck: true},
+		)
+		if err != nil {
+			t.Fatalf("loading container in helper process: %v", err)
+		}
+		// Signal readiness only after the independent process has loaded its
+		// own container state and is immediately ready to update it.
+		if err := os.WriteFile(readyPath, []byte("ready"), 0600); err != nil {
+			t.Fatalf("writing ready marker: %v", err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if _, err := os.Stat(releasePath); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for parent release")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := c.Update(conf, swapRes(os.Getenv(valueEnv))); err != nil {
+			t.Fatalf("updating container in helper process: %v", err)
+		}
+		return
+	}
+
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes("0")}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes("0")}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	readyDir := t.TempDir()
+	releasePath := filepath.Join(readyDir, "release")
+	type child struct {
+		cmd    *exec.Cmd
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	}
+	children := make([]*child, 0, 2)
+	values := []string{fmt.Sprint(3 * mib), fmt.Sprint(5 * mib)}
+	for i, value := range values {
+		c := &child{}
+		// Preserve the runsc test configuration flags (notably --runtime) used
+		// by the parent test process, but replace Go's test flags so this helper
+		// process runs only the helper branch of this test.
+		childArgs := make([]string, 0, len(os.Args))
+		for _, arg := range os.Args[1:] {
+			if strings.HasPrefix(arg, "-test.") {
+				continue
+			}
+			childArgs = append(childArgs, arg)
+		}
+		childArgs = append(childArgs, "-test.run=^TestPodMemorySwapConcurrentProcesses$")
+		c.cmd = exec.Command(os.Args[0], childArgs...)
+		c.cmd.Stdout = &c.stdout
+		c.cmd.Stderr = &c.stderr
+		readyPath := filepath.Join(readyDir, fmt.Sprintf("ready-%d", i))
+		c.cmd.Env = append(os.Environ(),
+			helperEnv+"=1",
+			rootEnv+"="+p.containers[0].Saver.RootDir,
+			sandboxEnv+"="+p.containers[0].ID,
+			containerEnv+"="+p.containers[i+1].ID,
+			valueEnv+"="+value,
+			readyEnv+"="+readyPath,
+			releaseEnv+"="+releasePath,
+		)
+		if err := c.cmd.Start(); err != nil {
+			t.Fatalf("starting helper process %d: %v", i, err)
+		}
+		children = append(children, c)
+	}
+
+	// Wait until both independent test processes are ready before allowing
+	// either one to update its container.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		childrenReady := true
+		for i := range children {
+			if _, err := os.Stat(filepath.Join(readyDir, fmt.Sprintf("ready-%d", i))); err != nil {
+				childrenReady = false
+				break
+			}
+		}
+		if childrenReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			var diagnostics strings.Builder
+			for i, c := range children {
+				_ = c.cmd.Process.Kill()
+				waitErr := c.cmd.Wait()
+				fmt.Fprintf(&diagnostics, "helper %d wait=%v stdout=%s stderr=%s\\n",
+					i, waitErr, c.stdout.String(), c.stderr.String())
+			}
+			t.Fatalf("timed out waiting for independent update processes: %s", diagnostics.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.WriteFile(releasePath, []byte("release"), 0600); err != nil {
+		for _, c := range children {
+			_ = c.cmd.Process.Kill()
+			_ = c.cmd.Wait()
+		}
+		t.Fatalf("releasing update processes: %v", err)
+	}
+	for i, c := range children {
+		if err := c.cmd.Wait(); err != nil {
+			t.Fatalf("helper process %d failed: %v; stdout=%s stderr=%s", i, err, c.stdout.String(), c.stderr.String())
+		}
+	}
+	p.checkSwap("after concurrent independent-process updates", fmt.Sprint(8*mib))
+}
+
+func TestPodMemorySwapReconcilesFailedDestroy(t *testing.T) {
+	podSpecs, ids := createSpecs([]string{"sleep", "1000"}, []string{"sleep", "1000"}, []string{"sleep", "1000"})
+	podSpecs[1].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(2 * mib))}
+	podSpecs[2].Linux = &specs.Linux{Resources: swapRes(fmt.Sprint(3 * mib))}
+	p := startSwapPod(t, podSpecs, ids, false /* noRootContainer */)
+
+	app := p.containers[1]
+	failingCgroup, _ := newFailingSwapCgroup(t)
+	app.Sandbox.CgroupJSON = failingCgroup
+	if err := app.Destroy(); err == nil {
+		t.Fatal("Destroy() succeeded despite failed sandbox swap reconciliation")
+	} else if !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("Destroy() failed for an unexpected reason: %v", err)
+	}
+
+	if _, err := runsccontainer.Load(
+		app.Saver.RootDir,
+		runsccontainer.FullID{SandboxID: p.containers[0].ID, ContainerID: app.ID},
+		runsccontainer.LoadOpts{Exact: true, ReadOnly: true},
+	); !os.IsNotExist(err) {
+		t.Fatalf("destroyed container state still exists, load error = %v", err)
+	}
+	marker := filepath.Join(
+		app.Saver.RootDir,
+		".sandbox-cgroup-locks",
+		hex.EncodeToString([]byte(p.containers[0].ID))+".pending",
+	)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("pending reconciliation marker missing after failed destroy update: %v", err)
+	}
+
+	// The remaining application container performs the next reconciliation.
+	remaining := p.containers[2]
+	if err := remaining.Update(p.conf, swapRes(fmt.Sprint(3*mib))); err != nil {
+		t.Fatalf("reconciling aggregate after failed destroy update: %v", err)
+	}
+	p.checkSwap("after reconciling failed destroy update", fmt.Sprint(3*mib))
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("pending reconciliation marker still exists, stat error = %v", err)
 	}
 }

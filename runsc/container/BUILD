@@ -193,6 +193,12 @@ go_test(
 )
 
 go_test(
+    name = "sandbox_cgroup_lock_test",
+    srcs = ["sandbox_cgroup_lock_test.go"],
+    embed = [":container"],
+)
+
+go_test(
     name = "gofer_maxprocs_test",
     srcs = ["gofer_maxprocs_test.go"],
     embed = [":container"],

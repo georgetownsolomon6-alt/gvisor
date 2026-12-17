@@ -39,12 +39,13 @@ import (
 )
 
 const (
-	subtreeControl    = "cgroup.subtree_control"
-	controllersFile   = "cgroup.controllers"
-	cgroup2Key        = "cgroup2"
-	memoryLimitCgroup = "memory.max"
-	cpuLimitCgroup    = "cpu.max"
-	maxLimitStr       = "max"
+	subtreeControl      = "cgroup.subtree_control"
+	controllersFile     = "cgroup.controllers"
+	cgroup2Key          = "cgroup2"
+	memoryLimitCgroup   = "memory.max"
+	memorySwapMaxCgroup = "memory.swap.max"
+	cpuLimitCgroup      = "cpu.max"
+	maxLimitStr         = "max"
 )
 
 // DefaultCPUPeriod is the CFS period used when the OCI spec sets none, in
@@ -148,8 +149,16 @@ func (c *cgroupV2) Install(res *specs.LinuxResources) error {
 		// Kubernetes can pre-create the pod cgroup and pass the swap limit
 		// through the OCI spec. Preserve the existing resource ownership
 		// contract for pre-created cgroups, but still honor memory.swap.max.
-		if err := setMemorySwap(res, c.MakePath("")); err != nil {
+		// Use the shared parser so Unified takes precedence over structured
+		// Memory.Swap just as it does in cgroupV2.Update.
+		swap, set, err := MemorySwapMax(res)
+		if err != nil {
 			return err
+		}
+		if set {
+			if err := c.SetMemorySwapMax(swap); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -666,6 +675,56 @@ func setMemorySwap(spec *specs.LinuxResources, path string) error {
 		}
 	}
 	return nil
+}
+
+// MemorySwapMax returns the memory.swap.max requested by res and whether
+// the spec explicitly sets a swap limit. Unified takes precedence because
+// cgroupV2.Update applies unified resources after structured fields.
+func MemorySwapMax(res *specs.LinuxResources) (int64, bool, error) {
+	if res == nil {
+		return 0, false, nil
+	}
+	if v, ok := res.Unified[memorySwapMaxCgroup]; ok {
+		v = strings.TrimSpace(v)
+		if v == maxLimitStr {
+			return -1, true, nil
+		}
+		swap, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || swap < 0 {
+			return 0, false, fmt.Errorf("invalid unified resource %s=%q", memorySwapMaxCgroup, v)
+		}
+		return swap, true, nil
+	}
+	if res.Memory == nil || res.Memory.Swap == nil {
+		return 0, false, nil
+	}
+	// Keep this validation consistent with setMemorySwap: OCI Memory.Swap
+	// cannot be applied without an explicit Memory.Limit.
+	if res.Memory.Limit == nil {
+		return 0, false, errors.New("cgroup: Memory.Swap is set without Memory.Limit")
+	}
+	// setMemorySwap leaves memory.swap.max unchanged when Swap is zero.
+	if *res.Memory.Swap == 0 {
+		return 0, false, nil
+	}
+	limit := *res.Memory.Limit
+	swap, err := convertMemorySwapToCgroupV2Value(*res.Memory.Swap, limit)
+	if err != nil {
+		return 0, false, err
+	}
+	return swap, true, nil
+}
+
+// SetMemorySwapMax implements Cgroup.SetMemorySwapMax.
+func (c *cgroupV2) SetMemorySwapMax(swap int64) error {
+	if swap < -1 {
+		return fmt.Errorf("invalid memory.swap.max value %d", swap)
+	}
+	value := maxLimitStr
+	if swap >= 0 {
+		value = strconv.FormatInt(swap, 10)
+	}
+	return setValue(c.MakePath(""), memorySwapMaxCgroup, value)
 }
 
 type pid2 struct {

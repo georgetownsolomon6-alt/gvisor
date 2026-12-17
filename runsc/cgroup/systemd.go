@@ -212,6 +212,36 @@ func (c *cgroupSystemd) Update(res *specs.LinuxResources) error {
 	return (&io2{}).set(res, c.MakePath(""))
 }
 
+// SetMemorySwapMax implements Cgroup.SetMemorySwapMax. Setting the unit
+// property keeps the value in force if systemd reapplies unit properties.
+func (c *cgroupSystemd) SetMemorySwapMax(swap int64) error {
+	if swap < -1 {
+		return fmt.Errorf("invalid memory.swap.max value %d", swap)
+	}
+	prop := ^uint64(0) // systemd represents infinity as UINT64_MAX.
+	if swap >= 0 {
+		prop = uint64(swap)
+	}
+	ctx := context.Background()
+	conn, err := systemdDbus.NewWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetUnitPropertiesContext(
+		ctx,
+		c.unitName(),
+		true, /* runtime */
+		newProp("MemorySwapMax", prop),
+	); err != nil {
+		// Do not translate NoSuchUnit to os.ErrNotExist: callers use that
+		// sentinel to identify a missing kernel memory.swap.max control file,
+		// which is a different and intentionally ignored condition.
+		return fmt.Errorf("setting MemorySwapMax of systemd unit %q: %w", c.unitName(), err)
+	}
+	return nil
+}
+
 func (c *cgroupSystemd) unitName() string {
 	return fmt.Sprintf("%s-%s.scope", c.ScopePrefix, c.Name)
 }
@@ -390,6 +420,10 @@ func newProp(name string, units any) systemdDbus.Property {
 // resourceProps returns the unit properties that apply `res`.
 func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.Property, error) {
 	var resProps []systemdDbus.Property
+	var unifiedSwapOverride bool
+	if res != nil {
+		_, unifiedSwapOverride = res.Unified[memorySwapMaxCgroup]
+	}
 	for controllerName, ctrlr := range controllers2 {
 		// First check if our controller is found in the system.
 		found := false
@@ -404,7 +438,12 @@ func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.
 			if err != nil {
 				return nil, err
 			}
-			resProps = append(resProps, props...)
+			for _, prop := range props {
+				if unifiedSwapOverride && prop.Name == "MemorySwapMax" {
+					continue
+				}
+				resProps = append(resProps, prop)
+			}
 			continue
 		}
 		if ctrlr.optional() {
@@ -413,6 +452,23 @@ func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.
 			}
 		} else {
 			return nil, fmt.Errorf("mandatory cgroup controller %q is missing for %q", controllerName, c.Path)
+		}
+	}
+	// The generic cgroup v2 path applies Unified values after structured
+	// resources. systemd has no generic equivalent, so explicitly translate
+	// memory.swap.max to its MemorySwapMax unit property, preserving the same
+	// override precedence on both drivers.
+	if unifiedSwapOverride {
+		swap, set, err := MemorySwapMax(res)
+		if err != nil {
+			return nil, err
+		}
+		if set {
+			value := ^uint64(0)
+			if swap >= 0 {
+				value = uint64(swap)
+			}
+			resProps = append(resProps, newProp("MemorySwapMax", value))
 		}
 	}
 	return resProps, nil

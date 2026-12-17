@@ -15,8 +15,10 @@
 package container
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
@@ -473,6 +475,104 @@ func (s *StateFile) tmpStatePath() string {
 // lockPath is the full path to the lock file.
 func (s *StateFile) lockPath() string {
 	return buildPath(s.RootDir, s.ID, "lock")
+}
+
+// sandboxCgroupLockStripes bounds persistent lock files independently of
+// the number of sandboxes created over the lifetime of the runtime root.
+const sandboxCgroupLockStripes = 64
+
+// lockSandboxCgroupResources serializes sandbox-wide resource aggregation
+// across runsc processes. Lock files are intentionally never removed: unlinking
+// a flock file while a process holds it or waits on it can split waiters across
+// different inodes and defeat mutual exclusion. Hash collisions only introduce
+// contention between otherwise unrelated sandboxes.
+func lockSandboxCgroupResources(rootDir, sandboxID string) (func() error, error) {
+	lockDir := filepath.Join(rootDir, ".sandbox-cgroup-locks")
+	if err := os.MkdirAll(lockDir, 0700); err != nil {
+		return nil, fmt.Errorf("creating sandbox cgroup lock directory: %w", err)
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(sandboxID))
+	stripe := h.Sum32() % sandboxCgroupLockStripes
+	lockPath := filepath.Join(lockDir, fmt.Sprintf("%02x.lock", stripe))
+	lock := flock.New(lockPath)
+	if err := lock.Lock(); err != nil {
+		return nil, fmt.Errorf("acquiring sandbox cgroup resource lock %q: %w", lockPath, err)
+	}
+	return lock.Unlock, nil
+}
+
+// sandboxCgroupResourcesPendingPath returns a per-sandbox durable marker path.
+// The sandbox ID is hex-encoded so it cannot introduce path separators.
+func sandboxCgroupResourcesPendingPath(rootDir, sandboxID string) string {
+	return filepath.Join(
+		rootDir,
+		".sandbox-cgroup-locks",
+		hex.EncodeToString([]byte(sandboxID))+".pending",
+	)
+}
+
+// markSandboxCgroupResourcesPending records that container metadata may have
+// changed without the sandbox cgroup aggregate being updated. The caller must
+// hold the sandbox cgroup resource lock. The marker is durable before the
+// metadata mutation begins, so a process crash leaves evidence for the next
+// lifecycle operation to reconcile.
+func markSandboxCgroupResourcesPending(rootDir, sandboxID string) error {
+	lockDir := filepath.Join(rootDir, ".sandbox-cgroup-locks")
+	if err := os.MkdirAll(lockDir, 0700); err != nil {
+		return fmt.Errorf("creating sandbox cgroup lock directory: %w", err)
+	}
+	path := sandboxCgroupResourcesPendingPath(rootDir, sandboxID)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("creating sandbox cgroup reconciliation marker: %w", err)
+	}
+	if _, err := f.Write([]byte("pending\n")); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("writing sandbox cgroup reconciliation marker: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("syncing sandbox cgroup reconciliation marker: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing sandbox cgroup reconciliation marker: %w", err)
+	}
+	dir, err := os.Open(lockDir)
+	if err != nil {
+		return fmt.Errorf("opening sandbox cgroup lock directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("syncing sandbox cgroup lock directory: %w", err)
+	}
+	return nil
+}
+
+// clearSandboxCgroupResourcesPending removes the durable marker after a
+// successful aggregate update. The caller must hold the sandbox cgroup
+// resource lock.
+func clearSandboxCgroupResourcesPending(rootDir, sandboxID string) error {
+	path := sandboxCgroupResourcesPendingPath(rootDir, sandboxID)
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("removing sandbox cgroup reconciliation marker: %w", err)
+	}
+	lockDir := filepath.Dir(path)
+	dir, err := os.Open(lockDir)
+	if err != nil {
+		return fmt.Errorf("opening sandbox cgroup lock directory: %w", err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("syncing sandbox cgroup lock directory: %w", err)
+	}
+	return nil
 }
 
 // Destroy deletes all state created by the stateFile. It may be called with the

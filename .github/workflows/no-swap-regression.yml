@@ -1,0 +1,137 @@
+# Runs the sandbox NoSwap aggregation and cross-process locking regressions.
+name: NoSwap regression
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - master
+      - "release/**"
+
+concurrency:
+  group: no-swap-regression-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  no-swap-regression:
+    name: NoSwap and cross-process aggregation (amd64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    # Select a writable parent whose children receive memory.swap.max.
+    # The cgroup mount root itself may be a special root with no swap control
+    # file; the hosted runner's system.slice is normally the delegated parent.
+    - id: cgroup
+      name: Find a cgroup v2 parent with swap accounting
+      run: |
+        parent="$(sudo bash -euo pipefail <<'EOF'
+        if [[ "$(stat -fc %T /sys/fs/cgroup)" != "cgroup2fs" ]]; then
+          echo "::error::The runner is not using cgroup v2." >&2
+          exit 1
+        fi
+        grep -qw memory /sys/fs/cgroup/cgroup.controllers || {
+          echo "::error::The cgroup v2 memory controller is unavailable." >&2
+          exit 1
+        }
+        grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || {
+          echo "::error::The cgroup v2 memory controller is not enabled for child cgroups." >&2
+          exit 1
+        }
+
+        runner_cgroup="$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)"
+        runner_parent="$(dirname "${runner_cgroup}")"
+        for candidate in "${runner_parent}" "${runner_cgroup}" /system.slice /user.slice /; do
+          candidate="${candidate%/}"
+          [[ -n "${candidate}" ]] || candidate="/"
+          if [[ "${candidate}" == "/" ]]; then
+            path=/sys/fs/cgroup
+          else
+            path="/sys/fs/cgroup${candidate}"
+          fi
+          [[ -e "${path}/memory.swap.max" ]] || continue
+          [[ -e "${path}/cgroup.subtree_control" ]] || continue
+          grep -qw memory "${path}/cgroup.subtree_control" || continue
+          test -w "${path}" || continue
+
+          probe="${path}/.gvisor-noswap-preflight-probe"
+          if ! mkdir "${probe}"; then
+            continue
+          fi
+          if [[ -e "${probe}/memory.swap.max" ]]; then
+            rmdir "${probe}"
+            printf '%s\n' "${candidate}"
+            exit 0
+          fi
+          rmdir "${probe}"
+        done
+        echo "::error::No writable cgroup v2 parent exposes memory.swap.max to child cgroups." >&2
+        exit 1
+        EOF
+        )"
+        echo "Using cgroup parent: ${parent}"
+        echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
+
+    # These focused package tests include cgroup v2 parsing/application,
+    # systemd MemorySwapMax property mapping, and the independent-process
+    # flock regression. The lock test has its own Bazel target so it cannot
+    # be omitted from the package's explicit test source list.
+    - name: Run cgroup and sandbox-lock unit tests
+      run: |
+        make test TARGETS='//runsc/cgroup:cgroup_test //runsc/container:sandbox_cgroup_lock_test'
+
+    # The cgroupfs NoSwap tests below do not exercise the systemd D-Bus
+    # implementation. Require a live systemd manager and a swap-accounted
+    # child scope, then run a dedicated test that updates MemorySwapMax over
+    # D-Bus and reads back the kernel memory.swap.max control.
+    - name: Verify live systemd cgroup prerequisites
+      run: |
+        sudo bash -euo pipefail <<'EOF'
+        if [[ ! -d /run/systemd/system ]]; then
+          echo "::error::systemd is not running on the CI host." >&2
+          exit 1
+        fi
+        version="$(systemctl --version | awk 'NR == 1 { print $2 }')"
+        if [[ ! "${version}" =~ ^[0-9]+$ ]] || (( version < 244 )); then
+          echo "::error::systemd >= 244 is required; found ${version}." >&2
+          exit 1
+        fi
+        busctl --system status org.freedesktop.systemd1 >/dev/null
+        slice=/sys/fs/cgroup/system.slice
+        if [[ ! -e "${slice}/cgroup.subtree_control" ]] ||
+           ! grep -qw memory "${slice}/cgroup.subtree_control"; then
+          echo "::error::system.slice does not expose the memory controller to child units." >&2
+          exit 1
+        fi
+        probe="${slice}/.gvisor-noswap-systemd-probe-${BASHPID}"
+        mkdir "${probe}"
+        trap 'rmdir "${probe}" 2>/dev/null || true' EXIT
+        if [[ ! -e "${probe}/memory.swap.max" ]]; then
+          echo "::error::systemd child scopes do not expose memory.swap.max." >&2
+          exit 1
+        fi
+        EOF
+
+    - name: Run live systemd MemorySwapMax integration
+      env:
+        GVISOR_TEST_SYSTEMD_CGROUP: "1"
+      run: |
+        make sudo TARGETS='//runsc/cgroup:cgroup_test' ARGS='-test.run=TestSystemdMemorySwapMaxIntegration -test.v'
+
+
+    # This executes the real root-level cgroup v2 tests against runsc. The
+    # regex selects all NoSwap tests, including concurrent goroutine updates,
+    # independent runsc processes, NoRoot pods, and failed-update/delete
+    # reconciliation. root-tests installs the candidate runtime and runs the
+    # test binary with the privileges required to create cgroups.
+    - name: Run live NoSwap aggregation regressions
+      env:
+        GVISOR_TEST_CGROUP_PARENT: ${{ steps.cgroup.outputs.parent }}
+      run: |
+        make root-tests ARGS='-test.run="Test.*PodMemorySwap"'
