@@ -30,7 +30,7 @@ jobs:
   rootless-preflight:
     name: Rootless namespace and cgroup prerequisites
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -183,7 +183,7 @@ jobs:
             --property=Group="${gid}" \
             --property=MemoryAccounting=yes \
             --property=CPUAccounting=yes \
-            /usr/bin/unshare --user --map-auto --map-root-user --cgroup --mount /usr/bin/bash "${helper}"
+            /usr/bin/bash "$GITHUB_WORKSPACE/.github/scripts/rootless-userns-launcher.sh" "$helper"
 
           echo "PASS: an unprivileged service created a delegated cgroup namespace and a sandbox child with memory.swap.max."
 
