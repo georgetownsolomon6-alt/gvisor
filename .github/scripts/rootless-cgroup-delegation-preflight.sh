@@ -41,9 +41,17 @@ for controller in ${controllers}; do
   printf '+%s\n' "${controller}" > "${cgroup_root}/cgroup.subtree_control"
 done
 
-# This is the same sibling layout runsc uses when its CgroupsPath is relative
-# to the current cgroup namespace root.
-mkdir "${cgroup_root}/sandbox"
-test -e "${cgroup_root}/sandbox/memory.swap.max"
+# Give a nonzero mapped UID ownership of the delegated root, then verify
+# that the rootless runtime identity can create a sandbox cgroup.
+chown 1:1 "${cgroup_root}"
+setpriv --reuid=1 --regid=1 --clear-groups /usr/bin/bash -euo pipefail -c '
+  set -euo pipefail
+  echo "=== Non-root identity inside user namespace ==="
+  id
+  test "$(id -u)" = "1"
+  mkdir "$1/sandbox"
+  test -e "$1/sandbox/memory.swap.max"
+  echo "PASS: nonzero UID created sandbox cgroup and sees memory.swap.max."
+' _ "${cgroup_root}"
 printf 'DELEGATED_CGROUP_PARENT=%s\n' "$(cat /proc/self/cgroup)"
 printf 'SANDBOX_SWAP_CONTROL=%s\n' "${cgroup_root}/sandbox/memory.swap.max"
