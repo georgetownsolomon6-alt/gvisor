@@ -1264,20 +1264,6 @@ func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
 		rootDir := os.Getenv(rootEnv)
 		readyPath := os.Getenv(readyEnv)
 		releasePath := os.Getenv(releaseEnv)
-		if err := os.WriteFile(readyPath, []byte("ready"), 0600); err != nil {
-			t.Fatalf("writing ready marker: %v", err)
-		}
-		deadline := time.Now().Add(15 * time.Second)
-		for {
-			if _, err := os.Stat(releasePath); err == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for parent release")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-
 		conf := testutil.TestConfig(t)
 		conf.RootDir = rootDir
 		c, err := runsccontainer.Load(
@@ -1290,6 +1276,21 @@ func TestPodMemorySwapConcurrentProcesses(t *testing.T) {
 		)
 		if err != nil {
 			t.Fatalf("loading container in helper process: %v", err)
+		}
+		// Signal readiness only after the independent process has loaded its
+		// own container state and is immediately ready to update it.
+		if err := os.WriteFile(readyPath, []byte("ready"), 0600); err != nil {
+			t.Fatalf("writing ready marker: %v", err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			if _, err := os.Stat(releasePath); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for parent release")
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 		if err := c.Update(conf, swapRes(os.Getenv(valueEnv))); err != nil {
 			t.Fatalf("updating container in helper process: %v", err)
