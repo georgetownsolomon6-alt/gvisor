@@ -7764,6 +7764,7 @@ func TestStartWithSandboxSwapLimit(t *testing.T) {
 		rootless  bool
 		applyErr  error
 		wantStart bool
+		wantErr   bool
 	}{
 		{
 			name:      "rootless permission error continues startup",
@@ -7781,10 +7782,12 @@ func TestStartWithSandboxSwapLimit(t *testing.T) {
 			name:     "rootless unexpected error blocks startup",
 			rootless: true,
 			applyErr: errors.New("unexpected cgroup failure"),
+			wantErr:  true,
 		},
 		{
 			name:     "rootful permission error blocks startup",
 			applyErr: os.ErrPermission,
+			wantErr:  true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -7799,8 +7802,8 @@ func TestStartWithSandboxSwapLimit(t *testing.T) {
 			if got := started; got != tc.wantStart {
 				t.Errorf("start callback called = %t, want %t", got, tc.wantStart)
 			}
-			if gotErr := err != nil; gotErr == tc.wantStart {
-				t.Errorf("startWithSandboxSwapLimit() error = %v, want error: %t", err, !tc.wantStart)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("startWithSandboxSwapLimit() error = %v, want error: %t", err, tc.wantErr)
 			}
 		})
 	}
