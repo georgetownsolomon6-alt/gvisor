@@ -87,9 +87,9 @@ jobs:
 
               if [[ -r "${cgroup_dir}/cgroup.subtree_control" ]] &&
                  grep -qw memory "${cgroup_dir}/cgroup.subtree_control"; then
-                echo "PASS: memory controller is enabled for descendants."
+                echo "INFO: the runner's current cgroup enables memory for descendants."
               else
-                fail "The runner cgroup has not enabled the memory controller for descendants."
+                echo "::warning::The runner's current cgroup does not enable memory for descendants. The OCI integration test must validate the actual sandbox cgroup path."
               fi
 
               swap_control="${cgroup_dir}/memory.swap.max"
@@ -132,4 +132,4 @@ jobs:
             exit 1
           fi
 
-          echo "PASS: runner has the user-namespace and cgroup prerequisites for the next-stage rootless OCI test."
+          echo "PASS: basic user-namespace and cgroup swap-permission prerequisites are present. Full OCI cgroup setup remains to be tested."
