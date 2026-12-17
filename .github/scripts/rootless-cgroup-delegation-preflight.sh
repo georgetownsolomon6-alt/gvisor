@@ -36,11 +36,11 @@ enable=""
 for controller in ${controllers}; do
   enable="${enable}+${controller} "
 done
-printf '%s\\n' "${enable}" > "${cgroup_root}/cgroup.subtree_control"
+printf '%s\n' "${enable}" > "${cgroup_root}/cgroup.subtree_control"
 
 # This is the same sibling layout runsc uses when its CgroupsPath is relative
 # to the current cgroup namespace root.
 mkdir "${cgroup_root}/sandbox"
 test -e "${cgroup_root}/sandbox/memory.swap.max"
-printf 'DELEGATED_CGROUP_PARENT=%s\\n' "$(cat /proc/self/cgroup)"
-printf 'SANDBOX_SWAP_CONTROL=%s\\n' "${cgroup_root}/sandbox/memory.swap.max"
+printf 'DELEGATED_CGROUP_PARENT=%s\n' "$(cat /proc/self/cgroup)"
+printf 'SANDBOX_SWAP_CONTROL=%s\n' "${cgroup_root}/sandbox/memory.swap.max"
