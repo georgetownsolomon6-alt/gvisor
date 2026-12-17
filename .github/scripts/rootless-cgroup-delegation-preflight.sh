@@ -20,9 +20,7 @@ set -euo pipefail
 # delegated cgroup before executing it.
 mount --make-rprivate /
 mkdir -p /sys/fs/cgroup
-if mountpoint -q /sys/fs/cgroup; then
-  umount /sys/fs/cgroup
-fi
+umount /sys/fs/cgroup 2>/dev/null || true
 mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup
 
 echo "=== Delegated cgroup namespace ==="
