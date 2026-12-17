@@ -144,7 +144,7 @@ jobs:
             echo "cgroup namespace view:"
             cat /proc/self/cgroup
             echo "cgroup2 mount:"
-            findmnt -no FSTYPE,ROOT,TARGET,OPTIONS -t cgroup2
+            findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS -t cgroup2
           '; then
             echo "PASS: unprivileged user and cgroup namespaces can be created."
           else
@@ -160,8 +160,17 @@ jobs:
             mkdir -p "$1"
             mount -t cgroup2 -o nsdelegate cgroup2 "$1"
             echo "Mounted cgroup2 view:"
-            findmnt -no FSTYPE,ROOT,TARGET,OPTIONS "$1"
+            findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS "$1"
+            echo "Namespace cgroup path:"
+            cat /proc/self/cgroup
+            echo "Available controllers:"
             cat "$1/cgroup.controllers"
+            echo "Swap control:"
+            ls -l "$1/memory.swap.max"
+            echo "Trying to create a child cgroup (no processes or control values are changed):"
+            mkdir "$1/gvisor-preflight-child"
+            rmdir "$1/gvisor-preflight-child"
+            echo "PASS: cgroup namespace root permits child cgroup creation."
           ' sh "$mount_dir"; then
             echo "PASS: cgroup2 can be mounted from an unprivileged user namespace."
           else
