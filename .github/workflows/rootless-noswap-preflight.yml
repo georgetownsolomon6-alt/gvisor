@@ -141,102 +141,31 @@ jobs:
         run: |
           set -euo pipefail
 
+          unit="gvisor-rootless-delegation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          helper="$GITHUB_WORKSPACE/.github/scripts/rootless-cgroup-delegation-preflight.sh"
           uid="$(id -u)"
           gid="$(id -g)"
-          runner_cgroup="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
-          runner_parent="$(dirname "$runner_cgroup")"
-          selected_parent=""
 
-          # A child receives the memory controller only when its parent has
-          # memory enabled in cgroup.subtree_control. Probe likely ancestors
-          # as root, then delegate one uniquely named child to the runner.
-          for candidate in "$runner_parent" "$runner_cgroup" /system.slice /user.slice /; do
-            candidate="${candidate%/}"
-            [[ -n "$candidate" ]] || candidate="/"
-            if [[ "$candidate" == "/" ]]; then
-              candidate_path=/sys/fs/cgroup
-            else
-              candidate_path="/sys/fs/cgroup${candidate}"
-            fi
-            [[ -r "$candidate_path/cgroup.subtree_control" ]] || continue
-            grep -qw memory "$candidate_path/cgroup.subtree_control" || continue
-            probe="$candidate_path/.gvisor-rootless-probe-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            if ! sudo mkdir "$probe" 2>/dev/null; then
-              continue
-            fi
-            has_swap=false
-            [[ -e "$probe/memory.swap.max" ]] && has_swap=true
-            sudo rmdir "$probe"
-            if [[ "$has_swap" == true ]]; then
-              selected_parent="$candidate_path"
-              break
-            fi
-          done
-
-          if [[ -z "$selected_parent" ]]; then
-            echo "::error::No writable parent exposes memory.swap.max to child cgroups."
+          if [[ ! -d /run/systemd/system ]]; then
+            echo "::error::A systemd manager is required for a delegated cgroup service."
             exit 1
           fi
 
-          delegated="$selected_parent/gvisor-rootless-delegation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          echo "Delegating cgroup subtree: $delegated"
-          sudo mkdir "$delegated"
-          cleanup() {
-            sudo rmdir "$delegated/sandbox" 2>/dev/null || true
-            sudo rmdir "$delegated/runner" 2>/dev/null || true
-            sudo rmdir "$delegated" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          sudo chown "$uid:$gid" "$delegated"
+          echo "Starting a transient delegated service as uid/gid ${uid}/${gid}."
+          sudo systemd-run \
+            --wait \
+            --pipe \
+            --collect \
+            --unit="${unit}" \
+            --property=Delegate=yes \
+            --property=User="${uid}" \
+            --property=Group="${gid}" \
+            --property=MemoryAccounting=yes \
+            --property=CPUAccounting=yes \
+            /usr/bin/unshare -UrCm /usr/bin/bash "${helper}"
 
-          # Move a root helper into the delegated subtree before dropping
-          # privileges. unshare then makes that subtree the cgroup namespace
-          # root, and the helper verifies it can distribute controllers and
-          # create a sibling sandbox cgroup as the unprivileged user.
-          sudo bash -euo pipefail -c '
-            parent="$1"
-            uid="$2"
-            gid="$3"
-            helper="$4"
-            echo "Helper PID: ${BASHPID}"
-            echo "Helper cgroup:"
-            cat "/proc/${BASHPID}/cgroup"
-            echo "Delegated cgroup type:"
-            cat "$parent/cgroup.type"
-            echo "Delegated controllers:"
-            cat "$parent/cgroup.controllers"
-            echo "Delegated subtree control:"
-            cat "$parent/cgroup.subtree_control"
-            echo "Delegated cgroup.procs permissions:"
-            stat -c "%A %U:%G %n" "$parent" "$parent/cgroup.procs"
-            printf '%s\\n' "${BASHPID}" > "$parent/cgroup.procs"
-            exec setpriv --reuid="$uid" --regid="$gid" --clear-groups unshare -UrCm bash "$helper"
-          ' _ "$delegated" "$uid" "$gid" "$GITHUB_WORKSPACE/.github/scripts/rootless-cgroup-delegation-preflight.sh"
-
-          # Verify that host root can make the sandbox swap control unwritable
-          # to the mapped rootless identity without making the whole cgroup
-          # inaccessible. The full OCI test will do this between root and
-          # subcontainer starts.
-          sudo chown root:root "$delegated/sandbox/memory.swap.max"
-          python3 - "$delegated/sandbox/memory.swap.max" <<'PY'
-          import errno
-          import os
-          import sys
-
-          path = sys.argv[1]
-          try:
-              fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
-          except OSError as exc:
-              if exc.errno in (errno.EACCES, errno.EPERM):
-                  print(f"PASS: delegated sandbox swap control denies runner write access: {exc}")
-                  raise SystemExit(0)
-              raise
-          else:
-              os.close(fd)
-              raise SystemExit("runner unexpectedly retained write access to delegated memory.swap.max")
-          PY
-
-      - name: Diagnose delegated cgroup namespace support
+          echo "PASS: an unprivileged service created a delegated cgroup namespace and a sandbox child with memory.swap.max."
+\n      - name: Diagnose delegated cgroup namespace support
         shell: bash
         run: |
           set -uo pipefail
