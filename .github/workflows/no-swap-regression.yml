@@ -1,0 +1,71 @@
+# Runs the sandbox NoSwap aggregation and cross-process locking regressions.
+name: NoSwap regression
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - master
+      - "release/**"
+
+concurrency:
+  group: no-swap-regression-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  no-swap-regression:
+    name: NoSwap and cross-process aggregation (amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    # The integration tests must exercise a real cgroup v2 memory.swap.max
+    # control. Fail rather than silently accepting Go tests that skip when the
+    # runner does not expose the required controller/accounting interface.
+    - name: Require writable cgroup v2 memory and swap controls
+      run: |
+        sudo bash -euo pipefail <<'EOF'
+        if [[ "$(stat -fc %T /sys/fs/cgroup)" != "cgroup2fs" ]]; then
+          echo "::error::The runner is not using cgroup v2."
+          exit 1
+        fi
+        grep -qw memory /sys/fs/cgroup/cgroup.controllers || {
+          echo "::error::The cgroup v2 memory controller is unavailable."
+          exit 1
+        }
+        grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || {
+          echo "::error::The cgroup v2 memory controller is not enabled for child cgroups."
+          exit 1
+        }
+        test -e /sys/fs/cgroup/memory.swap.max || {
+          echo "::error::The runner does not expose memory.swap.max."
+          exit 1
+        }
+        test -w /sys/fs/cgroup || {
+          echo "::error::The runner cannot create test cgroups."
+          exit 1
+        }
+        EOF
+
+    # These focused package tests include cgroup v2 parsing/application,
+    # systemd MemorySwapMax property mapping, and the independent-process
+    # flock regression. The lock test has its own Bazel target so it cannot
+    # be omitted from the package's explicit test source list.
+    - name: Run cgroup and sandbox-lock unit tests
+      run: |
+        make test TARGETS='//runsc/cgroup:cgroup_test //runsc/container:sandbox_cgroup_lock_test'
+
+    # This executes the real root-level cgroup v2 tests against runsc. The
+    # regex selects all NoSwap tests, including concurrent goroutine updates,
+    # independent runsc processes, NoRoot pods, and failed-update/delete
+    # reconciliation. root-tests installs the candidate runtime and runs the
+    # test binary with the privileges required to create cgroups.
+    - name: Run live NoSwap aggregation regressions
+      run: |
+        make root-tests ARGS='-test.run=^(TestPodMemorySwap|TestNoRootPodMemorySwap)'
