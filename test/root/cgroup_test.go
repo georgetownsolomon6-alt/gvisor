@@ -1382,8 +1382,8 @@ func TestPodMemorySwapReconcilesFailedDestroy(t *testing.T) {
 		Cgroup: realCgroup,
 		err:    errors.New("injected memory.swap.max write failure"),
 	}
-	if err := app.Destroy(); err != nil {
-		t.Fatalf("Destroy() returned error after best-effort aggregate failure: %v", err)
+	if err := app.Destroy(); err == nil {
+		t.Fatal("Destroy() succeeded despite failed sandbox swap reconciliation")
 	}
 
 	if _, err := runsccontainer.Load(
