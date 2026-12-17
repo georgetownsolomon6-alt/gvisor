@@ -7756,3 +7756,52 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		}
 	}
 }
+
+
+func TestStartWithSandboxSwapLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rootless  bool
+		applyErr  error
+		wantStart bool
+	}{
+		{
+			name:      "rootless permission error continues startup",
+			rootless:  true,
+			applyErr:  os.ErrPermission,
+			wantStart: true,
+		},
+		{
+			name:      "rootless read-only error continues startup",
+			rootless:  true,
+			applyErr:  unix.EROFS,
+			wantStart: true,
+		},
+		{
+			name:     "rootless unexpected error blocks startup",
+			rootless: true,
+			applyErr: errors.New("unexpected cgroup failure"),
+		},
+		{
+			name:     "rootful permission error blocks startup",
+			applyErr: os.ErrPermission,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := &config.Config{Rootless: tc.rootless}
+			started := false
+			err := startWithSandboxSwapLimit(conf, func() error {
+				return tc.applyErr
+			}, func() error {
+				started = true
+				return nil
+			})
+			if got := started; got != tc.wantStart {
+				t.Errorf("start callback called = %t, want %t", got, tc.wantStart)
+			}
+			if gotErr := err != nil; gotErr == tc.wantStart {
+				t.Errorf("startWithSandboxSwapLimit() error = %v, want error: %t", err, !tc.wantStart)
+			}
+		})
+	}
+}
