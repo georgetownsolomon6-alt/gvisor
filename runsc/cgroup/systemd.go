@@ -420,8 +420,11 @@ func newProp(name string, units any) systemdDbus.Property {
 // resourceProps returns the unit properties that apply `res`.
 func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.Property, error) {
 	var resProps []systemdDbus.Property
-\t_, unifiedSwapOverride := res.Unified[memorySwapMaxCgroup]
-\tfor controllerName, ctrlr := range controllers2 {
+	var unifiedSwapOverride bool
+	if res != nil {
+		_, unifiedSwapOverride = res.Unified[memorySwapMaxCgroup]
+	}
+	for controllerName, ctrlr := range controllers2 {
 		// First check if our controller is found in the system.
 		found := false
 		for _, knownController := range c.Controllers {
