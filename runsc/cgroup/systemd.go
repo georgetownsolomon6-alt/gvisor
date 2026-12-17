@@ -445,6 +445,25 @@ func (c *cgroupSystemd) resourceProps(res *specs.LinuxResources) ([]systemdDbus.
 			return nil, fmt.Errorf("mandatory cgroup controller %q is missing for %q", controllerName, c.Path)
 		}
 	}
+	// The generic cgroup v2 path applies Unified values after structured
+	// resources. systemd has no generic equivalent, so explicitly translate
+	// memory.swap.max to its MemorySwapMax unit property, preserving the same
+	// override precedence on both drivers.
+	if res != nil {
+		if _, ok := res.Unified[memorySwapMaxCgroup]; ok {
+			swap, set, err := MemorySwapMax(res)
+			if err != nil {
+				return nil, err
+			}
+			if set {
+				value := ^uint64(0)
+				if swap >= 0 {
+					value = uint64(swap)
+				}
+				resProps = append(resProps, newProp("MemorySwapMax", value))
+			}
+		}
+	}
 	return resProps, nil
 }
 
