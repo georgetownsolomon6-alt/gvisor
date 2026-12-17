@@ -60,7 +60,7 @@ jobs:
           grep -qw memory "${path}/cgroup.subtree_control" || continue
           test -w "${path}" || continue
 
-          probe="${path}/.gvisor-noswap-preflight-$"
+          probe="${path}/.gvisor-noswap-preflight-probe"
           if ! mkdir "${probe}"; then
             continue
           fi
@@ -95,4 +95,4 @@ jobs:
       env:
         GVISOR_TEST_CGROUP_PARENT: ${{ steps.cgroup.outputs.parent }}
       run: |
-        make root-tests ARGS='-test.run=^(TestPodMemorySwap|TestNoRootPodMemorySwap)'
+        make root-tests ARGS='-test.run="Test.*PodMemorySwap"'
