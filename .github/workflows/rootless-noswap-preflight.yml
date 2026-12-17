@@ -1,0 +1,135 @@
+# Checks whether a non-root Actions runner can exercise the rootless NoSwap path.
+name: Rootless NoSwap preflight
+
+"on":
+  pull_request:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/rootless-noswap-preflight.yml"
+      - "runsc/container/**"
+      - "runsc/cgroup/**"
+  push:
+    branches:
+      - rootless-noswap-startup-regression
+    paths:
+      - ".github/workflows/rootless-noswap-preflight.yml"
+      - "runsc/container/**"
+      - "runsc/cgroup/**"
+
+concurrency:
+  group: rootless-noswap-preflight-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rootless-preflight:
+    name: Rootless namespace and cgroup prerequisites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check rootless OCI prerequisites without elevated privileges
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          failures=0
+          fail() {
+            echo "::error::$1"
+            failures=$((failures + 1))
+          }
+
+          echo "=== Runner identity ==="
+          id
+          if [[ "$(id -u)" == "0" ]]; then
+            fail "This preflight must run as an ordinary, non-root user."
+          fi
+
+          echo
+          echo "=== User namespaces ==="
+          if unshare -Ur sh -c 'test "$(id -u)" = "0"'; then
+            echo "PASS: an unprivileged user namespace can be created."
+          else
+            fail "Unprivileged user namespaces are unavailable."
+          fi
+
+          echo
+          echo "=== Cgroup v2 ==="
+          fs_type="$(stat -fc %T /sys/fs/cgroup 2>&1)" || fs_type="unavailable"
+          echo "Cgroup filesystem: ${fs_type}"
+          if [[ "${fs_type}" != "cgroup2fs" ]]; then
+            fail "The runner is not using a unified cgroup v2 hierarchy."
+          fi
+
+          if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]] ||
+             ! grep -qw memory /sys/fs/cgroup/cgroup.controllers; then
+            fail "The cgroup v2 memory controller is not available."
+          fi
+
+          cgroup_rel="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
+          if [[ -z "${cgroup_rel}" ]]; then
+            fail "Could not resolve the runner process's cgroup v2 path."
+          else
+            cgroup_dir="/sys/fs/cgroup${cgroup_rel}"
+            echo "Runner cgroup: ${cgroup_dir}"
+
+            if [[ ! -d "${cgroup_dir}" ]]; then
+              fail "The runner's cgroup directory does not exist at the expected mount path."
+            else
+              if [[ -r "${cgroup_dir}/cgroup.controllers" ]] &&
+                 grep -qw memory "${cgroup_dir}/cgroup.controllers"; then
+                echo "PASS: memory controller is available to child cgroups."
+              else
+                fail "The runner cgroup does not expose the memory controller to child cgroups."
+              fi
+
+              if [[ -r "${cgroup_dir}/cgroup.subtree_control" ]] &&
+                 grep -qw memory "${cgroup_dir}/cgroup.subtree_control"; then
+                echo "PASS: memory controller is enabled for descendants."
+              else
+                fail "The runner cgroup has not enabled the memory controller for descendants."
+              fi
+
+              swap_control="${cgroup_dir}/memory.swap.max"
+              if [[ ! -e "${swap_control}" ]]; then
+                fail "memory.swap.max is missing from the runner's cgroup."
+              else
+                echo "memory.swap.max: $(cat "${swap_control}")"
+                echo "Checking write-open permission without writing or changing the control value."
+                if python3 - "${swap_control}" <<'PY'
+          import errno
+          import os
+          import sys
+
+          path = sys.argv[1]
+          try:
+              fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+          except OSError as exc:
+              if exc.errno in (errno.EACCES, errno.EPERM):
+                  print(f"PASS: non-root write access is denied as expected ({exc}).")
+                  raise SystemExit(0)
+              print(f"FAIL: opening memory.swap.max failed for an unexpected reason: {exc}.")
+              raise SystemExit(1)
+          else:
+              os.close(fd)
+              print("FAIL: the runner user can open memory.swap.max for writing; this does not reproduce the required permission-denied condition.")
+              raise SystemExit(1)
+          PY
+                then
+                  :
+                else
+                  fail "The cgroup swap control does not provide the expected permission-denied condition."
+                fi
+              fi
+            fi
+          fi
+
+          echo
+          if (( failures > 0 )); then
+            echo "::error::Rootless NoSwap preflight failed with ${failures} unmet prerequisite(s)."
+            exit 1
+          fi
+
+          echo "PASS: runner has the user-namespace and cgroup prerequisites for the next-stage rootless OCI test."
