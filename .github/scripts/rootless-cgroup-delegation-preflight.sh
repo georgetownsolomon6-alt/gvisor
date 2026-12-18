@@ -37,7 +37,7 @@ mapfile -t root_pids < "${cgroup_root}/cgroup.procs"
 echo "Moving delegated service processes into runner child: ${root_pids[*]}"
 for pid in "${root_pids[@]}"; do
   if [[ -e "/proc/${pid}" ]]; then
-    printf '%s\\n' "${pid}" > "${cgroup_root}/runner/cgroup.procs"
+    printf '%s\n' "${pid}" > "${cgroup_root}/runner/cgroup.procs"
   fi
 done
 if [[ -s "${cgroup_root}/cgroup.procs" ]]; then
