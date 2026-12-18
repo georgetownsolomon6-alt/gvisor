@@ -57,11 +57,15 @@ done
 # Give a nonzero mapped UID ownership of the delegated root, then verify
 # that the rootless runtime identity can create a sandbox cgroup.
 chown 1:1 "${cgroup_root}"
-setpriv --reuid=1 --regid=1 --clear-groups /usr/bin/bash -euo pipefail -c '
+# The GID-map setup requires /proc/<pid>/setgroups=deny. Do not pass
+# --clear-groups to setpriv: it invokes setgroups(2), which the kernel denies.
+# Switching the real/effective primary GID to a mapped GID remains permitted.
+setpriv --reuid=1 --regid=1 /usr/bin/bash -euo pipefail -c '
   set -euo pipefail
   echo "=== Non-root identity inside user namespace ==="
   id
   test "$(id -u)" = "1"
+  test "$(id -g)" = "1"
   mkdir "$1/sandbox"
   test -e "$1/sandbox/memory.swap.max"
   echo "PASS: nonzero UID created sandbox cgroup and sees memory.swap.max."
