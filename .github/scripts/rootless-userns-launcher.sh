@@ -39,7 +39,7 @@ unshare --user --fork /usr/bin/bash -c '
   pid_file="$1"
   continue_file="$2"
   helper="$3"
-  printf "%s\\n" "$BASHPID" > "$pid_file"
+  printf "%s\n" "$BASHPID" > "$pid_file"
   while [[ ! -e "$continue_file" ]]; do
     /bin/sleep 0.01
   done
