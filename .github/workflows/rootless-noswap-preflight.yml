@@ -40,6 +40,9 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
+          echo "Preflight SHA: ${GITHUB_SHA}"
+          echo "Trigger event: ${GITHUB_EVENT_NAME}"
+          echo "Workflow ref: ${GITHUB_REF}"
 
           failures=0
           fail() {
