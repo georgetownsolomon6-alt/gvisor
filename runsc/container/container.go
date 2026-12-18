@@ -610,18 +610,32 @@ func (c *Container) Restore(conf *config.Config, imagePath string, directIO sand
 	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
 }
 
-func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
-	// Apply the pod aggregate before starting the application workload. The
-	// metadata for this container is already registered at this point.
-	if c.Sandbox != nil && !specutils.IsRootContainer(c.Spec) {
-		if err := adjustSandboxMemorySwap(c.Sandbox, c.Saver.RootDir); err != nil {
+// startWithSandboxSwapLimit applies the sandbox swap limit before starting
+// the workload. A tolerated rootless permission error must not skip start.
+func startWithSandboxSwapLimit(conf *config.Config, applySwapLimit func() error, start func() error) error {
+	if applySwapLimit != nil {
+		if err := applySwapLimit(); err != nil {
 			if err := handleCgroupInstallErr(conf, "sandbox swap limit", err); err != nil {
 				return err
 			}
 		}
 	}
-	if err := c.modify(func() error {
-		return c.startLocked(conf, action, startRoot, startSub)
+	return start()
+}
+
+func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+	// Apply the pod aggregate before starting the application workload. The
+	// metadata for this container is already registered at this point.
+	var applySwapLimit func() error
+	if c.Sandbox != nil && !specutils.IsRootContainer(c.Spec) {
+		applySwapLimit = func() error {
+			return adjustSandboxMemorySwap(c.Sandbox, c.Saver.RootDir)
+		}
+	}
+	if err := startWithSandboxSwapLimit(conf, applySwapLimit, func() error {
+		return c.modify(func() error {
+			return c.startLocked(conf, action, startRoot, startSub)
+		})
 	}); err != nil {
 		return err
 	}

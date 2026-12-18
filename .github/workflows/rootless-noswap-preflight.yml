@@ -1,0 +1,235 @@
+# Checks rootless NoSwap startup and delegated cgroup prerequisites on a non-root Actions runner.
+name: Rootless NoSwap preflight
+
+"on":
+  pull_request:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/rootless-noswap-preflight.yml"
+      - ".github/scripts/**"
+      - "runsc/container/**"
+      - "runsc/cgroup/**"
+  push:
+    branches:
+      - rootless-noswap-startup-regression
+    paths:
+      - ".github/workflows/rootless-noswap-preflight.yml"
+      - ".github/scripts/**"
+      - "runsc/container/**"
+      - "runsc/cgroup/**"
+
+concurrency:
+  group: rootless-noswap-preflight-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rootless-preflight:
+    name: Rootless namespace and cgroup prerequisites
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check rootless OCI prerequisites without elevated privileges
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "Preflight SHA: ${GITHUB_SHA}"
+          echo "Trigger event: ${GITHUB_EVENT_NAME}"
+          echo "Workflow ref: ${GITHUB_REF}"
+
+          failures=0
+          fail() {
+            echo "::error::$1"
+            failures=$((failures + 1))
+          }
+
+          echo "=== Runner identity ==="
+          id
+          if [[ "$(id -u)" == "0" ]]; then
+            fail "This preflight must run as an ordinary, non-root user."
+          fi
+
+          echo
+          echo "=== User namespaces ==="
+          if unshare -Ur sh -c 'test "$(id -u)" = "0"'; then
+            echo "PASS: an unprivileged user namespace can be created."
+          else
+            fail "Unprivileged user namespaces are unavailable."
+          fi
+
+          echo
+          echo "=== Cgroup v2 ==="
+          fs_type="$(stat -fc %T /sys/fs/cgroup 2>&1)" || fs_type="unavailable"
+          echo "Cgroup filesystem: ${fs_type}"
+          if [[ "${fs_type}" != "cgroup2fs" ]]; then
+            fail "The runner is not using a unified cgroup v2 hierarchy."
+          fi
+
+          if [[ ! -r /sys/fs/cgroup/cgroup.controllers ]] ||
+             ! grep -qw memory /sys/fs/cgroup/cgroup.controllers; then
+            fail "The cgroup v2 memory controller is not available."
+          fi
+
+          cgroup_rel="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)"
+          if [[ -z "${cgroup_rel}" ]]; then
+            fail "Could not resolve the runner process's cgroup v2 path."
+          else
+            cgroup_dir="/sys/fs/cgroup${cgroup_rel}"
+            echo "Runner cgroup: ${cgroup_dir}"
+
+            if [[ ! -d "${cgroup_dir}" ]]; then
+              fail "The runner's cgroup directory does not exist at the expected mount path."
+            else
+              if [[ -r "${cgroup_dir}/cgroup.controllers" ]] &&
+                 grep -qw memory "${cgroup_dir}/cgroup.controllers"; then
+                echo "PASS: memory controller is available to child cgroups."
+              else
+                fail "The runner cgroup does not expose the memory controller to child cgroups."
+              fi
+
+              if [[ -r "${cgroup_dir}/cgroup.subtree_control" ]] &&
+                 grep -qw memory "${cgroup_dir}/cgroup.subtree_control"; then
+                echo "INFO: the runner's current cgroup enables memory for descendants."
+              else
+                echo "::warning::The runner's current cgroup does not enable memory for descendants. The OCI integration test must validate the actual sandbox cgroup path."
+              fi
+
+              swap_control="${cgroup_dir}/memory.swap.max"
+              if [[ ! -e "${swap_control}" ]]; then
+                fail "memory.swap.max is missing from the runner's cgroup."
+              else
+                echo "memory.swap.max: $(cat "${swap_control}")"
+                echo "Checking write-open permission without writing or changing the control value."
+                if python3 - "${swap_control}" <<'PY'
+          import errno
+          import os
+          import sys
+
+          path = sys.argv[1]
+          try:
+              fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC)
+          except OSError as exc:
+              if exc.errno in (errno.EACCES, errno.EPERM):
+                  print(f"PASS: non-root write access is denied as expected ({exc}).")
+                  raise SystemExit(0)
+              print(f"FAIL: opening memory.swap.max failed for an unexpected reason: {exc}.")
+              raise SystemExit(1)
+          else:
+              os.close(fd)
+              print("FAIL: the runner user can open memory.swap.max for writing; this does not reproduce the required permission-denied condition.")
+              raise SystemExit(1)
+          PY
+                then
+                  :
+                else
+                  fail "The cgroup swap control does not provide the expected permission-denied condition."
+                fi
+              fi
+            fi
+          fi
+
+          echo
+          if (( failures > 0 )); then
+            echo "::error::Rootless NoSwap preflight failed with ${failures} unmet prerequisite(s)."
+            exit 1
+          fi
+
+          echo "PASS: basic user-namespace and cgroup swap-permission prerequisites are present. Full OCI cgroup setup remains to be tested."
+
+      - name: Prepare subordinate user and group IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+          user="$(id -un)"
+          if ! grep -q "^${user}:" /etc/subuid; then
+            echo "${user}:600000:65536" | sudo tee -a /etc/subuid >/dev/null
+          fi
+          if ! grep -q "^${user}:" /etc/subgid; then
+            echo "${user}:600000:65536" | sudo tee -a /etc/subgid >/dev/null
+          fi
+          sudo apt-get update
+          sudo apt-get install -y uidmap
+          command -v newuidmap
+          command -v newgidmap
+          echo "Subordinate IDs prepared for ${user}."
+
+      - name: Verify writable delegated cgroup v2 subtree
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unit="gvisor-rootless-delegation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          helper="$GITHUB_WORKSPACE/.github/scripts/rootless-cgroup-delegation-preflight.sh"
+          uid="$(id -u)"
+          gid="$(id -g)"
+
+          if [[ ! -d /run/systemd/system ]]; then
+            echo "::error::A systemd manager is required for a delegated cgroup service."
+            exit 1
+          fi
+
+          echo "Starting a transient delegated service as uid/gid ${uid}/${gid}."
+          sudo systemd-run \
+            --wait \
+            --pipe \
+            --collect \
+            --unit="${unit}" \
+            --property=Delegate=yes \
+            --property=User="${uid}" \
+            --property=Group="${gid}" \
+            --property=MemoryAccounting=yes \
+            --property=CPUAccounting=yes \
+            /usr/bin/bash "$GITHUB_WORKSPACE/.github/scripts/rootless-userns-launcher.sh" "$helper"
+
+          echo "PASS: an unprivileged service created a delegated cgroup namespace and a sandbox child with memory.swap.max."
+
+      - name: Diagnose delegated cgroup namespace support
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "=== User + cgroup namespace ==="
+          if unshare -UrC sh -c '
+            echo "uid=$(id -u)"
+            echo "cgroup namespace view:"
+            cat /proc/self/cgroup
+            echo "cgroup2 mount:"
+            findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS -t cgroup2
+          '; then
+            echo "PASS: unprivileged user and cgroup namespaces can be created."
+          else
+            echo "::warning::The runner cannot create a combined unprivileged user/cgroup namespace."
+          fi
+
+          echo
+          echo "=== User-namespace cgroup2 mount ==="
+          mount_dir="$(mktemp -d "${RUNNER_TEMP}/gvisor-cgroupns.XXXXXX")"
+          if unshare -UrCm sh -c '
+            set -eu
+            mount --make-rprivate /
+            mkdir -p "$1"
+            mount -t cgroup2 -o nsdelegate cgroup2 "$1"
+            echo "Mounted cgroup2 view:"
+            findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS "$1"
+            echo "Namespace cgroup path:"
+            cat /proc/self/cgroup
+            echo "Available controllers:"
+            cat "$1/cgroup.controllers"
+            echo "Swap control:"
+            ls -l "$1/memory.swap.max"
+            echo "Trying to create a child cgroup (no processes or control values are changed):"
+            mkdir "$1/gvisor-preflight-child"
+            rmdir "$1/gvisor-preflight-child"
+            echo "PASS: cgroup namespace root permits child cgroup creation."
+          ' sh "$mount_dir"; then
+            echo "PASS: cgroup2 can be mounted from an unprivileged user namespace."
+          else
+            echo "::warning::The runner cannot mount a delegated cgroup2 view from an unprivileged user namespace."
+          fi
+          rmdir "$mount_dir" 2>/dev/null || true

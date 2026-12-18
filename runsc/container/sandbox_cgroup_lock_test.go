@@ -25,6 +25,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"gvisor.dev/gvisor/runsc/config"
 )
 
 func TestSandboxCgroupResourceLockSerializesProcesses(t *testing.T) {
@@ -321,6 +325,83 @@ func TestStopRootSandboxBeforeDestroy(t *testing.T) {
 			}
 			if _, err := os.Stat(statePath); !os.IsNotExist(err) {
 				t.Errorf("root state still exists or stat failed unexpectedly: %v", err)
+			}
+		})
+	}
+}
+
+func TestStartWithSandboxSwapLimit(t *testing.T) {
+	startFailure := errors.New("workload startup failed")
+	for _, tc := range []struct {
+		name      string
+		rootless  bool
+		apply     bool
+		applyErr  error
+		startErr  error
+		wantStart bool
+		wantErr   error
+	}{
+		{
+			name:      "rootless permission error continues startup",
+			rootless:  true,
+			apply:     true,
+			applyErr:  os.ErrPermission,
+			wantStart: true,
+		},
+		{
+			name:      "rootless read-only error continues startup",
+			rootless:  true,
+			apply:     true,
+			applyErr:  unix.EROFS,
+			wantStart: true,
+		},
+		{
+			name:     "rootless unexpected error blocks startup",
+			rootless: true,
+			apply:    true,
+			applyErr: errors.New("unexpected cgroup failure"),
+			wantErr:  errors.New("configuring sandbox swap limit: unexpected cgroup failure"),
+		},
+		{
+			name:     "rootful permission error blocks startup",
+			apply:    true,
+			applyErr: os.ErrPermission,
+			wantErr:  errors.New("configuring sandbox swap limit: permission denied"),
+		},
+		{
+			name:      "no sandbox swap update still starts workload",
+			wantStart: true,
+		},
+		{
+			name:      "startup error is preserved after tolerated rootless cgroup error",
+			rootless:  true,
+			apply:     true,
+			applyErr:  os.ErrPermission,
+			startErr:  startFailure,
+			wantStart: true,
+			wantErr:   startFailure,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := &config.Config{Rootless: tc.rootless}
+			started := false
+			var applySwapLimit func() error
+			if tc.apply {
+				applySwapLimit = func() error { return tc.applyErr }
+			}
+			err := startWithSandboxSwapLimit(conf, applySwapLimit, func() error {
+				started = true
+				return tc.startErr
+			})
+			if started != tc.wantStart {
+				t.Errorf("start callback called = %t, want %t", started, tc.wantStart)
+			}
+			if tc.wantErr == nil {
+				if err != nil {
+					t.Errorf("startWithSandboxSwapLimit() error = %v, want nil", err)
+				}
+			} else if err == nil || err.Error() != tc.wantErr.Error() {
+				t.Errorf("startWithSandboxSwapLimit() error = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}
