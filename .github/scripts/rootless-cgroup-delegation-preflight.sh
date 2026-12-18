@@ -29,9 +29,22 @@ cat /proc/self/cgroup
 findmnt -no FSTYPE,FSROOT,TARGET,OPTIONS "${cgroup_root}"
 cat "${cgroup_root}/cgroup.controllers"
 
-# The delegated root must be empty before it can distribute domain controllers.
+# The delegated root must have no internal processes before it can
+# distribute domain controllers. Move every process from this systemd service
+# into a child cgroup, not just the helper shell.
 mkdir "${cgroup_root}/runner"
-echo "$$" > "${cgroup_root}/runner/cgroup.procs"
+mapfile -t root_pids < "${cgroup_root}/cgroup.procs"
+echo "Moving delegated service processes into runner child: ${root_pids[*]}"
+for pid in "${root_pids[@]}"; do
+  if [[ -e "/proc/${pid}" ]]; then
+    printf '%s\\n' "${pid}" > "${cgroup_root}/runner/cgroup.procs"
+  fi
+done
+if [[ -s "${cgroup_root}/cgroup.procs" ]]; then
+  echo "Delegated cgroup root still contains processes:" >&2
+  cat "${cgroup_root}/cgroup.procs" >&2
+  exit 1
+fi
 
 # Leave cpuset.cpus and cpuset.mems empty so child groups inherit the
 # effective masks. The runtime has no explicit cpuset request in this test.
