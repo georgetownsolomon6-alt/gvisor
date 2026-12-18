@@ -68,3 +68,5 @@ setpriv --reuid=1 --regid=1 --clear-groups /usr/bin/bash -euo pipefail -c '
 ' _ "${cgroup_root}"
 printf 'DELEGATED_CGROUP_PARENT=%s\n' "$(cat /proc/self/cgroup)"
 printf 'SANDBOX_SWAP_CONTROL=%s\n' "${cgroup_root}/sandbox/memory.swap.max"
+
+# Exercise this delegation contract on every branch update touching this script.
