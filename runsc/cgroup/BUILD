@@ -37,6 +37,7 @@ go_test(
         "cgroup_test.go",
         "cgroup_v2_test.go",
         "devices_test.go",
+        "systemd_noswap_integration_test.go",
         "systemd_test.go",
     ],
     embed = [":cgroup"],

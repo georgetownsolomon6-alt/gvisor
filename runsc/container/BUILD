@@ -231,6 +231,12 @@ go_test(
 )
 
 go_test(
+    name = "sandbox_cgroup_lock_test",
+    srcs = ["sandbox_cgroup_lock_test.go"],
+    embed = [":container"],
+)
+
+go_test(
     name = "lifecycle_benchmark_test",
     size = "large",
     srcs = [
