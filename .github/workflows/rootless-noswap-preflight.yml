@@ -1,4 +1,4 @@
-# Checks whether a non-root Actions runner can exercise the rootless NoSwap path.
+# Checks rootless NoSwap startup and delegated cgroup prerequisites on a non-root Actions runner.
 name: Rootless NoSwap preflight
 
 "on":
